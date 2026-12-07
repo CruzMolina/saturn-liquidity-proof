@@ -65,5 +65,23 @@ jobs:
 
       - name: Run live mainnet fork liquidation proofs
         env:
-          ETH_RPC_URL: ${{ secrets.ETH_RPC_URL || 'https://eth.drpc.org' }}
-        run: forge test --fork-url "$ETH_RPC_URL" -vv
+          CUSTOM_RPC: ${{ secrets.ETH_RPC_URL }}
+        run: |
+          if [ -n "$CUSTOM_RPC" ]; then
+            RPCS=("$CUSTOM_RPC")
+          else
+            RPCS=(
+              "https://ethereum-rpc.publicnode.com"
+              "https://1rpc.io/eth"
+              "https://eth.llamarpc.com"
+              "https://eth.drpc.org"
+            )
+          fi
+          for url in "${RPCS[@]}"; do
+            echo "Trying fork RPC: $url"
+            if forge test --fork-url "$url" --threads 2 --retries 3 --delay 2 -vv; then
+              exit 0
+            fi
+            echo "RPC failed or rate-limited ($url), trying next..."
+          done
+          exit 1
