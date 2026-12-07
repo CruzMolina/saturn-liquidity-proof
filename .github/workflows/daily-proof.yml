@@ -1,0 +1,69 @@
+name: Scheduled Saturn Liquidity & Liquidation Proof
+
+on:
+  schedule:
+    - cron: "0 */6 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  pages: write
+  id-token: write
+
+jobs:
+  # Job 1: Always collect & publish live telemetry (including ORACLE_FROZEN weekend alerts!)
+  # Decoupled from fork-proofs so a live FeedDeviation() freeze never blocks dashboard updates.
+  collect-and-publish:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Node 24
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24
+
+      - name: Collect live on-chain Ethereum snapshot
+        env:
+          ETH_RPC_URL: ${{ secrets.ETH_RPC_URL || 'https://eth.drpc.org' }}
+        run: npm run collect
+
+      - name: Commit updated snapshot.json when changed
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          if ! git diff --quiet public/snapshot.json; then
+            git add public/snapshot.json
+            git commit -m "chore: refresh live Saturn liquidity snapshot"
+            git push
+          fi
+
+      - name: Upload static dashboard artifact for GitHub Pages
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: public
+
+  deploy-pages:
+    needs: collect-and-publish
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Deploy Curator Proof Dashboard to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v4
+
+  # Job 2: Independent live Ethereum mainnet fork liquidation verification
+  fork-proofs:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Foundry
+        uses: foundry-rs/foundry-toolchain@v1
+
+      - name: Run live mainnet fork liquidation proofs
+        env:
+          ETH_RPC_URL: ${{ secrets.ETH_RPC_URL || 'https://eth.drpc.org' }}
+        run: forge test --fork-url "$ETH_RPC_URL" -vv

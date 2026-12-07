@@ -1,0 +1,13 @@
+{
+  "name": "saturn-liquidity-proof",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Permissionless live Exit Liquidity, Oracle Telemetry, Looping Carry, and Multi-Route Morpho Liquidator Proof suite for Saturn (USDat / sUSDat).",
+  "scripts": {
+    "collect": "node collector/collect.mjs",
+    "serve": "node server.mjs",
+    "monitor": "node bot/monitor.mjs",
+    "test:fork": "forge test --fork-url https://eth.drpc.org -vv"
+  }
+}

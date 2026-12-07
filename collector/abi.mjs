@@ -1,0 +1,154 @@
+// Zero-dependency Ethereum JSON-RPC + minimal ABI encoder/decoder for Saturn Liquidity Proof.
+
+const DEFAULT_RPCS = [
+  process.env.ETH_RPC_URL,
+  "https://eth.drpc.org",
+  "https://ethereum-rpc.publicnode.com",
+  "https://rpc.ankr.com/eth",
+].filter(Boolean);
+
+export const SELECTORS = {
+  asset: "0x38d52e0f",
+  totalAssets: "0x01e1d114",
+  totalSupply: "0x18160ddd",
+  convertToAssets: "0x07a2d13a",
+  usdatBalance: "0xbfb74d71",
+  marketMode: "0x67946b64",
+  paused: "0x5c975abb",
+  depositFeeBps: "0xab879827",
+  redemptionFeeBps: "0xd68002f3",
+  getPrice: "0x98d5fdca",
+  deviationBps: "0x72741e18",
+  maxApiStaleness: "0xaf955c9b",
+  minPrice: "0xe45be8eb",
+  maxPrice: "0xe38d6b5c",
+  primaryFeed: "0xb5295506",
+  referenceFeed: "0xd3b42e2c",
+  latestRoundData: "0xfeaf968c",
+  balances: "0x4903b0d1",
+  balanceOf: "0x70a08231",
+  getDyUint: "0x556d6e9f", // get_dy(uint256,uint256,uint256)
+  getDyInt: "0x5e0d443f",  // get_dy(int128,int128,uint256)
+  price: "0xa035b1fe",
+  market: "0x5c60e39a",
+  getSmartLendingEntireData: "0xe2e6c90b",
+  quoteExactInputSingle: "0xc6a5026a",
+};
+
+export const KNOWN_ERRORS = {
+  "0xc7f602ab": "FeedDeviation()",
+  "0x19abf40e": "StaleReferencePrice()",
+  "0x3ee5aeb5": "AssetPaused()",
+  "0x82b42900": "Unauthorized()",
+};
+
+export function padUint(val) {
+  const n = BigInt(val);
+  if (n < 0n) throw new Error("Negative uint");
+  return n.toString(16).padStart(64, "0");
+}
+
+export function padInt(val) {
+  const n = BigInt(val);
+  if (n >= 0n) return n.toString(16).padStart(64, "0");
+  const two256 = 1n << 256n;
+  return (two256 + n).toString(16).padStart(64, "0");
+}
+
+export function padAddress(addr) {
+  return addr.toLowerCase().replace(/^0x/, "").padStart(64, "0");
+}
+
+export function padBytes32(hex) {
+  return hex.toLowerCase().replace(/^0x/, "").padStart(64, "0");
+}
+
+export function decodeUint(hex, wordIndex = 0) {
+  const clean = hex.replace(/^0x/, "");
+  const slice = clean.slice(wordIndex * 64, (wordIndex + 1) * 64);
+  if (!slice) return 0n;
+  return BigInt("0x" + slice);
+}
+
+export function decodeInt(hex, wordIndex = 0) {
+  const u = decodeUint(hex, wordIndex);
+  const signBit = 1n << 255n;
+  return u >= signBit ? u - (1n << 256n) : u;
+}
+
+export function decodeBool(hex, wordIndex = 0) {
+  return decodeUint(hex, wordIndex) !== 0n;
+}
+
+export function decodeAddress(hex, wordIndex = 0) {
+  const clean = hex.replace(/^0x/, "");
+  const slice = clean.slice(wordIndex * 64 + 24, (wordIndex + 1) * 64);
+  return "0x" + slice;
+}
+
+export function toFloat(valBigInt, decimals) {
+  const s = valBigInt.toString().padStart(decimals + 1, "0");
+  const whole = s.slice(0, s.length - decimals);
+  const frac = s.slice(s.length - decimals);
+  return Number(`${whole}.${frac}`);
+}
+
+export class RpcClient {
+  constructor(rpcs = DEFAULT_RPCS) {
+    this.rpcs = rpcs;
+    this.activeRpc = rpcs[0];
+    this.reqId = 1;
+  }
+
+  async callRpc(method, params) {
+    let lastErr;
+    const order = [this.activeRpc, ...this.rpcs.filter((r) => r !== this.activeRpc)];
+    for (const url of order) {
+      try {
+        const res = await fetch(url, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ jsonrpc: "2.0", id: this.reqId++, method, params }),
+          signal: AbortSignal.timeout(15000),
+        });
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        const json = await res.json();
+        if (json.error) {
+          const err = new Error(json.error.message || "RPC error");
+          err.rpcError = json.error;
+          throw err;
+        }
+        this.activeRpc = url;
+        return json.result;
+      } catch (e) {
+        if (e.rpcError && (e.rpcError.data || /revert|execution reverted/i.test(e.message))) {
+          throw e;
+        }
+        lastErr = e;
+      }
+    }
+    throw lastErr || new Error("All RPC endpoints failed");
+  }
+
+  async ethCall(to, data, blockTag = "latest") {
+    return this.callRpc("eth_call", [{ to, data }, blockTag]);
+  }
+
+  async tryEthCall(to, data, blockTag = "latest") {
+    try {
+      const result = await this.ethCall(to, data, blockTag);
+      return { ok: true, result };
+    } catch (e) {
+      const revertData = e?.rpcError?.data || "";
+      const selector = typeof revertData === "string" && revertData.startsWith("0x")
+        ? revertData.slice(0, 10).toLowerCase()
+        : null;
+      return {
+        ok: false,
+        error: KNOWN_ERRORS[selector] || e.message || "Reverted",
+        selector,
+        raw: revertData,
+      };
+    }
+  }
+}
