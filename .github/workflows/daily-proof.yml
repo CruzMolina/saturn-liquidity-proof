@@ -79,7 +79,7 @@ jobs:
           fi
           for url in "${RPCS[@]}"; do
             echo "Trying fork RPC: $url"
-            if forge test --fork-url "$url" --threads 2 --retries 3 --delay 2 -vv; then
+            if forge test --fork-url "$url" --threads 2 --fork-retries 4 --fork-retry-backoff 2000 -vv; then
               exit 0
             fi
             echo "RPC failed or rate-limited ($url), trying next..."
