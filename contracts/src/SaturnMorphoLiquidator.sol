@@ -36,6 +36,10 @@ interface IMorpho {
         returns (uint256 supplyShares, uint128 borrowShares, uint128 collateral);
 }
 
+interface IPendleMarketFactory {
+    function isValidMarket(address market) external view returns (bool);
+}
+
 interface IPendleMarket {
     function readTokens() external view returns (address sy, address pt, address yt);
     function isExpired() external view returns (bool);
@@ -213,6 +217,7 @@ contract SaturnMorphoLiquidator {
     error BadCallback();
     error BlockExpired(uint256 currentBlock, uint256 maxBlock);
     error CoinbasePaymentFailed();
+    error DirectEthRejected();
     error InvalidAmountSpec();
     error InvalidPendleMarket(address pendleMarket);
     error InvalidRecipient();
@@ -247,6 +252,7 @@ contract SaturnMorphoLiquidator {
     address public constant WETH = 0xC02aaA39b223FE8D0A0e5C4F27eAD9083C756Cc2;
 
     address public constant PENDLE_ROUTER_V4 = 0x888888888889758F76e7103c6CbF23ABbF58F946;
+    address public constant PENDLE_MARKET_FACTORY = 0x6d247b1c044fA1E22e6B04fA9F71Baf99EB29A9f;
     address public constant CURVE_SUSDAT_USDC = 0x04710a7B238386Da58EfAd8b65E150e5E17AA522;
     address public constant CURVE_USDAT_USDC = 0xF4d0CF32908b2C7f1021339c43Df0F77f06896d7;
     address public constant CURVE_3POOL = 0xbEbc44782C7dB0a1A60Cb6fe97d0b483032FF1C7;
@@ -287,10 +293,14 @@ contract SaturnMorphoLiquidator {
         uint256 minProfit;
         uint256 coinbasePaymentWei;
         uint256 maxUsdcForCoinbase;
+        uint256 startingCollateralBalance;
         uint256 startingLoanBalance;
     }
 
-    receive() external payable {}
+    /// @dev Accept ETH exclusively from WETH.withdraw() during coinbase tip payouts.
+    receive() external payable {
+        if (msg.sender != WETH) revert DirectEthRejected();
+    }
 
     /// @notice Execute a zero-inventory atomic liquidation on any supported Ethereum Saturn Morpho market.
     function liquidate(LiquidationParams calldata params)
@@ -321,6 +331,9 @@ contract SaturnMorphoLiquidator {
             underlyingToken = SUSDAT;
         } else {
             if (params.pendleMarket == address(0)) revert UnsupportedCollateral(mp.collateralToken);
+            if (!IPendleMarketFactory(PENDLE_MARKET_FACTORY).isValidMarket(params.pendleMarket)) {
+                revert InvalidPendleMarket(params.pendleMarket);
+            }
             (address sy, address pt, address yt) = IPendleMarket(params.pendleMarket).readTokens();
             if (pt != mp.collateralToken) revert InvalidPendleMarket(params.pendleMarket);
             underlyingToken = IPendleSY(sy).yieldToken();
@@ -356,6 +369,7 @@ contract SaturnMorphoLiquidator {
         uint256 effMinProfit =
             scaleNum < scaleDen ? (params.minProfit * scaleNum) / scaleDen : params.minProfit;
 
+        uint256 startingCollateralBal = IERC20(mp.collateralToken).balanceOf(address(this));
         uint256 startingLoanBal = IERC20(mp.loanToken).balanceOf(address(this));
         CallbackPayload memory payload = CallbackPayload({
             collateralToken: mp.collateralToken,
@@ -369,6 +383,7 @@ contract SaturnMorphoLiquidator {
             minProfit: effMinProfit,
             coinbasePaymentWei: params.coinbasePaymentWei,
             maxUsdcForCoinbase: params.maxUsdcForCoinbase,
+            startingCollateralBalance: startingCollateralBal,
             startingLoanBalance: startingLoanBal
         });
         bytes memory encoded = abi.encode(payload);
@@ -417,7 +432,8 @@ contract SaturnMorphoLiquidator {
         //    Pre-maturity: swapExactPtForToken(); Post-maturity: redeemPyToToken() (1:1 PY redemption)
         uint256 underlyingAmount;
         if (payload.pendleMarket != address(0)) {
-            uint256 seizedPt = IERC20(payload.collateralToken).balanceOf(address(this));
+            uint256 seizedPt =
+                IERC20(payload.collateralToken).balanceOf(address(this)) - payload.startingCollateralBalance;
             payload.collateralToken.safeApprove(PENDLE_ROUTER_V4, seizedPt);
 
             IPendleRouterV4.TokenOutput memory output = IPendleRouterV4.TokenOutput({
@@ -454,7 +470,7 @@ contract SaturnMorphoLiquidator {
                 revert InsufficientSwapOutput(underlyingAmount, payload.minUnderlyingOut);
             }
         } else {
-            underlyingAmount = IERC20(SUSDAT).balanceOf(address(this));
+            underlyingAmount = IERC20(SUSDAT).balanceOf(address(this)) - payload.startingCollateralBalance;
         }
 
         // 2. Swap underlying (sUSDat or USDat) -> USDC on Curve
@@ -487,6 +503,7 @@ contract SaturnMorphoLiquidator {
                 })
             );
             USDC.safeApprove(UNISWAP_ROUTER, 0);
+            if (usdcSpent > usdcRemaining) revert InsufficientProfit(0, payload.minProfit);
             usdcRemaining -= usdcSpent;
             IWETH(WETH).withdraw(payload.coinbasePaymentWei);
             (bool paid,) = block.coinbase.call{value: payload.coinbasePaymentWei}("");

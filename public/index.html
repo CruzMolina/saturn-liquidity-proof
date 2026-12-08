@@ -267,7 +267,7 @@
           <h2>1. Morpho Curator Market &amp; Exit Depth Matrix (All 5 Primary Markets Quoted)</h2>
           <div class="hint">Authoritative on-chain <code>IMorpho.market()</code> + per-market <code>oracle.price()</code> seizure math against live Curve &amp; Pendle AMM quotes</div>
         </div>
-        <a class="badge neutral" href="https://github.com/CruzMolina/saturn-liquidity-proof/blob/main/contracts/src/SaturnMorphoLiquidator.sol" target="_blank" rel="noopener noreferrer">Reference v2 Liquidator (Spot sUSDat + Pre/Post-Maturity PT · 13/13 Fork-Tested) ↗</a>
+        <a class="badge neutral" href="https://github.com/CruzMolina/saturn-liquidity-proof/blob/main/contracts/src/SaturnMorphoLiquidator.sol" target="_blank" rel="noopener noreferrer">Reference v2 Liquidator (Spot sUSDat + Pre/Post-Maturity PT · 15/15 Fork-Tested) ↗</a>
       </div>
       <div class="table-wrap">
         <table>
@@ -299,19 +299,19 @@
       <div class="callout" id="curator-callout">Loading curator synthesis...</div>
     </div>
 
-    <!-- Market-Structure Context Strip -->
+    <!-- Market-Structure Context Strip (Dynamically populated from live snapshot) -->
     <div class="section three-col">
       <div class="note-box">
-        <strong>Why sUSDat NAV is ~$0.97 (Not a Stablecoin Depeg)</strong>
+        <strong id="note-nav-title">Why sUSDat NAV Moves With STRC (Not a Stablecoin Depeg)</strong>
         <code>USDat</code> is the $1.00 reserve-backed stablecoin. <code>sUSDat</code> is a mark-to-market credit vault backed primarily by Ondo <code>STRCon</code> (Strategy's perpetual preferred stock <code>STRC</code>); share NAV fluctuates with <code>STRC</code> trading price plus accrued distributions.
       </div>
       <div class="note-box">
         <strong>Why sUSDat/USDC Oracle Marks Below Vault NAV</strong>
-        The <code>sUSDat/USDC</code> Morpho market uses a custom oracle (<a href="https://etherscan.io/address/0x5228F1C53475EC7a7Be9099B5bC549268016461d" target="_blank" rel="noopener noreferrer"><code>0x5228F1…</code></a>) currently pricing ~5.5% below vault NAV. Lower collateral pricing widens liquidator profit margins while reducing borrowers' effective max LTV (modeled below).
+        The <code>sUSDat/USDC</code> Morpho market uses a custom oracle (<a href="https://etherscan.io/address/0x5228F1C53475EC7a7Be9099B5bC549268016461d" target="_blank" rel="noopener noreferrer"><code>0x5228F1…</code></a>) <span id="note-oracle-discount">pricing below vault NAV</span>. Lower collateral pricing widens liquidator profit margins while reducing borrowers' effective max LTV (modeled below).
       </div>
       <div class="note-box">
         <strong>How Net Vault Cash &amp; Withdrawal Queue Work</strong>
-        Per <code>StakedUSDat.redeemQueuedShares()</code>, processed withdrawal claims are already deducted from <code>usdatBalance()</code> and segregated inside <a href="https://etherscan.io/address/0x4Bc9FEC04F0F95e9b42a3EF18F3C96fB57923D2e" target="_blank" rel="noopener noreferrer"><code>WithdrawalQueueERC721</code></a>. Pending unprocessed <code>sUSDat</code> shares escrowed in the queue are subtracted above to show true net unencumbered cash. <code>Elevated</code> is a non-paused parameter mode (<code>paused() = false</code>).
+        Per <code>StakedUSDat.redeemQueuedShares()</code>, processed withdrawal claims are already deducted from <code>usdatBalance()</code> and segregated inside <a href="https://etherscan.io/address/0x4Bc9FEC04F0F95e9b42a3EF18F3C96fB57923D2e" target="_blank" rel="noopener noreferrer"><code>WithdrawalQueueERC721</code></a>. Pending unprocessed <code>sUSDat</code> shares escrowed in the queue are subtracted above to show true net unencumbered cash. <span id="note-vault-mode">Vault parameter modes (<code>Normal</code> / <code>Elevated</code>) adjust fee/limit controls without pausing transfers.</span>
       </div>
     </div>
 
@@ -406,6 +406,16 @@
               <div class="k"><a href="https://etherscan.io/address/0xb6fe0f0811931a38aa97534bac3c147437223e38" target="_blank" rel="noopener noreferrer">Pendle sUSDat Market ↗</a></div>
               <div class="v" id="kv-pendle">—</div>
               <div class="s" style="font-size:11px;color:var(--muted);margin-top:3px;" id="kv-pendle-sub">—</div>
+            </div>
+            <div class="kv">
+              <div class="k"><a href="https://etherscan.io/address/0x4cCF6deB3d1895373f604b418fF55d8AdAE8b846" target="_blank" rel="noopener noreferrer">Pendle USDat Market ↗</a></div>
+              <div class="v" id="kv-pendle-usd">—</div>
+              <div class="s" style="font-size:11px;color:var(--muted);margin-top:3px;" id="kv-pendle-usd-sub">—</div>
+            </div>
+            <div class="kv">
+              <div class="k">Shared Curve USDC Depth</div>
+              <div class="v" id="kv-shared-usdc">—</div>
+              <div class="s" style="font-size:11px;color:var(--muted);margin-top:3px;" id="kv-shared-usdc-sub">—</div>
             </div>
           </div>
         </div>
@@ -731,8 +741,25 @@
 
         calloutEl.innerHTML =
           `<strong>Curator Takeaway (Live Per-Market Clearance):</strong> ${usdcText} ` +
-          `On larger whale markets, 1st-tx secondary-market ceilings clear <strong>${fmtExactUsd(usdtMkt?.maxSingleTxClearUsd)}</strong> on <code>sUSDat/USDT</code>, <strong>${fmtExactUsd(ptSusMkt?.maxSingleTxClearUsd)}</strong> on <code>PT-sUSDat/USDC</code>, and <strong>${fmtExactUsd(ptUsdMkt?.maxSingleTxClearUsd)}</strong> on <code>PT-USDat/USDC</code> — above Curve's available USDC reserves, larger exits rely on primary <code>USDat</code> arb refill or a standing institutional backstop.`;
+          `On larger whale markets, 1st-tx secondary-market ceilings clear <strong>${fmtExactUsd(usdtMkt?.maxSingleTxClearUsd)}</strong> on <code>sUSDat/USDT</code>, <strong>${fmtExactUsd(ptSusMkt?.maxSingleTxClearUsd)}</strong> on <code>PT-sUSDat/USDC</code>, and <strong>${fmtExactUsd(ptUsdMkt?.maxSingleTxClearUsd)}</strong> on <code>PT-USDat/USDC</code> — above Curve's available USDC reserves, larger exits rely on primary <code>USDat</code> arb refill or a standing institutional backstop. ` +
+          `<span style="color:var(--muted);">(Shared-pool note: <code>sUSDat</code> + <code>PT-sUSDat</code> markets share the same <strong>${fmtUsd(pools.curveSusdatUsdc.usdcBalance)}</strong> Curve <code>sUSDat/USDC</code> pool and <code>PT-USDat</code> USDC/USDT markets share the same <strong>${fmtUsd(pools.curveUsdatUsdc.usdcBalance)}</strong> Curve <code>USDat/USDC</code> pool — ceilings are not additive in a simultaneous cascade.)</span>`;
       }
+
+      // Dynamic Context Strip (avoids stale hardcoded NAV / discount / mode copy)
+      const liveNavForNote = vault.sharePriceUsd ?? pools.curveSusdatUsdc?.navUsedUsd;
+      if (liveNavForNote) {
+        document.getElementById("note-nav-title").textContent =
+          `Why sUSDat NAV is $${liveNavForNote.toFixed(4)} (Not a Stablecoin Depeg)`;
+      }
+      if (usdcMkt?.oracleVsNavPct !== null && usdcMkt?.oracleVsNavPct !== undefined) {
+        const disc = usdcMkt.oracleVsNavPct;
+        document.getElementById("note-oracle-discount").textContent =
+          disc < 0
+            ? `currently pricing ${Math.abs(disc).toFixed(2)}% below vault NAV`
+            : `currently pricing +${disc.toFixed(2)}% vs vault NAV`;
+      }
+      document.getElementById("note-vault-mode").innerHTML =
+        `Current vault mode: <code>${vault.marketMode}</code> (<code>paused() = ${vault.vaultPaused}</code>) — non-paused parameter modes adjust fee/limit controls without halting transfers.`;
 
       // Oracle Panel
       const ob = document.getElementById("oracle-badge");
@@ -779,6 +806,18 @@
         document.getElementById("kv-pendle-sub").textContent =
           `Implied APY: ${pSus.impliedApyPct}% · Exp ${pSus.expiry.slice(0, 10)}`;
       }
+
+      const pUsd = pendleMarkets.find((p) => p.name === "USDat");
+      if (pUsd) {
+        document.getElementById("kv-pendle-usd").textContent = fmtUsd(pUsd.liquidityUsd);
+        document.getElementById("kv-pendle-usd-sub").textContent =
+          `Implied APY: ${pUsd.impliedApyPct}% · Exp ${pUsd.expiry.slice(0, 10)}`;
+      }
+
+      const sharedUsdc = (pools.curveSusdatUsdc.usdcBalance || 0) + (pools.curveUsdatUsdc.usdcBalance || 0);
+      document.getElementById("kv-shared-usdc").textContent = fmtUsd(sharedUsdc);
+      document.getElementById("kv-shared-usdc-sub").textContent =
+        `${fmtUsd(pools.curveSusdatUsdc.usdcBalance)} sUSDat pool + ${fmtUsd(pools.curveUsdatUsdc.usdcBalance)} USDat pool (shared across 5 markets)`;
 
       // Populate Simulator Select (primary markets only)
       const sel = document.getElementById("sim-market");
@@ -949,12 +988,20 @@
         ? morphoAdaptiveBorrowApy(m.rateAtTargetPerSec, postUtil)
         : preBorrowApy;
 
-      // Apply exact oracle-vs-NAV haircut for spot sUSDat markets!
+      // Apply exact oracle-vs-spot haircut for both spot sUSDat and Pendle PT markets!
       const nav = SNAP.vault.sharePriceUsd ?? SNAP.pools.curveSusdatUsdc?.navUsedUsd ?? 1.0;
-      const oracleFactor =
-        m.collateralKind === "sUSDat" && m.oraclePriceUsd && nav > 0
-          ? m.oraclePriceUsd / nav
-          : 1.0;
+      let oracleFactor = 1.0;
+      if (m.collateralKind === "sUSDat" && m.oraclePriceUsd && nav > 0) {
+        oracleFactor = m.oraclePriceUsd / nav;
+      } else if ((m.collateralKind === "PT-sUSDat" || m.collateralKind === "PT-USDat") && m.oraclePriceUsd) {
+        const pm = SNAP.pendleMarkets.find((p) => p.name === (m.collateralKind === "PT-sUSDat" ? "sUSDat" : "USDat"));
+        const underlyingUsd = m.collateralKind === "PT-sUSDat" ? nav : 1.0;
+        const impliedApy = pm?.impliedApyPct ?? 0;
+        const days = Math.max(0, m.daysToExpiry ?? 0);
+        const fairPtSpotUsd = underlyingUsd / Math.pow(1 + impliedApy / 100, days / 365);
+        if (fairPtSpotUsd > 0) oracleFactor = m.oraclePriceUsd / fairPtSpotUsd;
+      }
+      const oracleDiscountPct = (oracleFactor - 1) * 100;
 
       const lltv = m.lltvPct / 100;
       const effectiveCollatForOracle = totalCollat * oracleFactor;
@@ -964,10 +1011,10 @@
 
       // Live interpolated Curve exit slippage + entry friction
       const isSusUnderlying = m.collateralKind === "sUSDat" || m.collateralKind === "PT-sUSDat";
-      const exitSlipBps = isSusUnderlying
-        ? interpolateSlippageBps(SNAP.pools.curveSusdatUsdc.quotes, totalCollat)
-        : interpolateSlippageBps(SNAP.pools.curveUsdatUsdc.quotes, totalCollat);
-      const entryFrictionBps = m.collateralKind === "sUSDat" ? (SNAP.vault.depositFeeBps || 25) : 15;
+      const targetCurvePool = isSusUnderlying ? SNAP.pools.curveSusdatUsdc : SNAP.pools.curveUsdatUsdc;
+      const exceedsCurveUsdc = totalCollat > (targetCurvePool?.usdcBalance || 0);
+      const exitSlipBps = interpolateSlippageBps(targetCurvePool.quotes, totalCollat);
+      const entryFrictionBps = m.collateralKind === "sUSDat" ? (SNAP.vault.depositFeeBps ?? 0) : 15;
       const roundTripBps = entryFrictionBps + exitSlipBps;
 
       const netApy = yApy * lev - postBorrowApy * (lev - 1);
@@ -983,7 +1030,7 @@
         const reason =
           nominalLtvPct >= m.lltvPct
             ? `nominal LTV (${nominalLtvPct.toFixed(1)}%) exceeds market LLTV (${m.lltvPct}%)`
-            : `${m.label}'s ${m.oracleVsNavPct}% oracle-vs-NAV discount pushes effective LTV past ${m.lltvPct}% LLTV`;
+            : `${m.label}'s ${oracleDiscountPct.toFixed(1)}% oracle-vs-spot discount pushes effective LTV past ${m.lltvPct}% LLTV`;
         warnings.push(`UNDERWATER ON ENTRY (HF ${hf.toFixed(2)}): ${lev.toFixed(1)}x is immediately liquidatable because ${reason}.`);
       }
       if (exceedsIdle) {
@@ -991,8 +1038,15 @@
       } else if (postUtil > 0.9 && totalBorrow > 0) {
         warnings.push(`IRM KINK TRIGGERED: Trade pushes utilization to ${(postUtil * 100).toFixed(1)}% (>90% target), raising borrow APY from ${preBorrowApy.toFixed(2)}% → ${postBorrowApy.toFixed(2)}%.`);
       }
+      if (exceedsCurveUsdc) {
+        warnings.push(`EXCEEDS CURVE POOL USDC DEPTH: ${fmtUsd(totalCollat)} collateral exceeds ${fmtUsd(targetCurvePool.usdcBalance)} live USDC in Curve (${isSusUnderlying ? "sUSDat/USDC" : "USDat/USDC"}) — slippage quote is clamped at the pool ceiling; full 1-tx secondary unwind is not executable.`);
+      }
       if (pastExpiry) {
-        warnings.push(`BREAKEVEN EXCEEDS PT MATURITY: Est. ${Math.round(breakevenDays)}d breakeven vs only ${m.daysToExpiry}d remaining until ${m.ptExpiry.slice(0, 10)} expiry (hold-to-maturity redemption avoids Curve exit slippage).`);
+        const maturityNote =
+          m.collateralKind === "PT-sUSDat"
+            ? "holding PT-sUSDat to maturity redeems into sUSDat — avoiding Pendle AMM slippage, NOT Curve sUSDat/USDC or withdrawal-queue exit slippage to repay USDC"
+            : "holding PT-USDat to maturity redeems 1:1 into USDat — avoiding Pendle AMM slippage, though repaying USDC still uses Curve USDat/USDC or primary redemption";
+        warnings.push(`BREAKEVEN EXCEEDS PT MATURITY: Est. ${Math.round(breakevenDays)}d breakeven vs only ${m.daysToExpiry}d remaining until ${m.ptExpiry.slice(0, 10)} expiry (${maturityNote}).`);
       }
 
       const warnEl = document.getElementById("sim-warn");

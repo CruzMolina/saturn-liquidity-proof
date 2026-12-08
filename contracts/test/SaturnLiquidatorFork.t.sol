@@ -466,7 +466,7 @@ contract SaturnLiquidatorForkTest {
         require(IERC20(liquidator.USDC()).balanceOf(SEARCHER) == profit, "searcher profit mismatch");
     }
 
-    // ---- 10–13. Safety Reverts ----
+    // ---- 10–15. Safety Reverts ----
     function testUnprofitableLiquidationRevertsCleanly() external {
         (uint128 shares,) = _createLiquidatablePosition(MARKET_SUSDAT_USDC, 50_000e6);
         VM.expectRevert();
@@ -537,6 +537,38 @@ contract SaturnLiquidatorForkTest {
                 maxBlock: block.number,
                 recipient: address(liquidator)
             })
+        );
+    }
+
+    function testFakePendleMarketReverts() external {
+        address fakeMarket = address(0x000000000000000000000000000000000000dEaD);
+        VM.expectRevert(
+            abi.encodeWithSelector(SaturnMorphoLiquidator.InvalidPendleMarket.selector, fakeMarket)
+        );
+        liquidator.liquidate(
+            SaturnMorphoLiquidator.LiquidationParams({
+                marketId: MARKET_PT_USDAT_USDC,
+                borrower: BORROWER,
+                pendleMarket: fakeMarket,
+                seizedAssets: 1e6,
+                repaidShares: 0,
+                minUnderlyingOut: 0,
+                minUsdcOut: 1,
+                minLoanOut: 1,
+                minProfit: 0,
+                coinbasePaymentWei: 0,
+                maxUsdcForCoinbase: 0,
+                maxBlock: block.number,
+                recipient: SEARCHER
+            })
+        );
+    }
+
+    function testDirectEthTransferReverts() external {
+        (bool ok, bytes memory ret) = address(liquidator).call{value: 1 wei}("");
+        require(
+            !ok && ret.length >= 4 && bytes4(ret) == SaturnMorphoLiquidator.DirectEthRejected.selector,
+            "direct ETH transfer should revert with DirectEthRejected"
         );
     }
 }
