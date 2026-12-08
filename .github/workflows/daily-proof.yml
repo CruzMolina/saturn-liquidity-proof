@@ -28,12 +28,12 @@ jobs:
           ETH_RPC_URL: ${{ secrets.ETH_RPC_URL || 'https://eth.drpc.org' }}
         run: npm run collect
 
-      - name: Commit updated snapshot.json when changed
+      - name: Commit updated snapshot.json and history.jsonl when changed
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          if ! git diff --quiet public/snapshot.json; then
-            git add public/snapshot.json
+          if ! git diff --quiet public/snapshot.json public/history.jsonl 2>/dev/null || [ -n "$(git status --porcelain public/snapshot.json public/history.jsonl)" ]; then
+            git add public/snapshot.json public/history.jsonl
             git commit -m "chore: refresh live Saturn liquidity snapshot"
             git push
           fi

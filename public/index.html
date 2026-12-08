@@ -380,6 +380,14 @@
               <div class="v" id="kv-fees">—</div>
             </div>
           </div>
+
+          <div style="margin-top:12px; padding-top:10px; border-top:1px solid var(--border);">
+            <div style="display:flex; justify-content:space-between; align-items:center; gap:8px; font-size:11.5px; margin-bottom:6px;">
+              <span style="color:var(--muted); font-family:var(--mono);" id="hist-summary">Rolling Uptime Ledger: loading…</span>
+              <a href="./history.jsonl" target="_blank" rel="noopener noreferrer" style="font-family:var(--mono); font-size:11px;">history.jsonl ↗</a>
+            </div>
+            <div id="hist-ticks" style="display:flex; gap:3px; height:16px; align-items:stretch;"></div>
+          </div>
         </div>
 
         <div class="card">
@@ -495,6 +503,7 @@
 
   <script>
     let SNAP = null;
+    let HISTORY = [];
     let ACTIVE_POOL = "susdat";
     const IS_LOCAL_HOST =
       window.location.hostname === "127.0.0.1" ||
@@ -561,8 +570,22 @@
     }
 
     async function loadSnapshot() {
-      const res = await fetch("./snapshot.json?t=" + Date.now());
+      const [res, histRes] = await Promise.all([
+        fetch("./snapshot.json?t=" + Date.now()),
+        fetch("./history.jsonl?t=" + Date.now()).catch(() => null),
+      ]);
       SNAP = await res.json();
+      if (histRes && histRes.ok) {
+        const txt = await histRes.text();
+        HISTORY = txt
+          .split("\n")
+          .map((l) => l.trim())
+          .filter(Boolean)
+          .map((l) => {
+            try { return JSON.parse(l); } catch { return null; }
+          })
+          .filter(Boolean);
+      }
       renderAll();
     }
 
@@ -709,7 +732,7 @@
       }
       if (fl) {
         lowItems.push(
-          `• <a href="https://etherscan.io/address/${fl.fslAddress}" target="_blank" rel="noopener noreferrer">Fluid DEX 49 / fSL49 (USDat/USDC)</a>: ${fl.totalTvlUsd !== null ? "$" + fl.totalTvlUsd.toFixed(2) : "—"} Liquidity Layer reserves ($${fl.usdcReserve ?? 0} USDC / $${fl.usdatReserve ?? 0} USDat · ${fl.totalSupplyShares ?? 0} shares · ${fl.status})`
+          `• <a href="https://etherscan.io/address/${fl.fslAddress}" target="_blank" rel="noopener noreferrer">Fluid DEX 49 / fSL49 (USDat/USDC)</a>: ${fl.totalTvlUsd !== null ? "$" + fl.totalTvlUsd.toFixed(2) : "—"} Liquidity Layer reserves ($${fl.usdcReserve ?? 0} USDC / $${fl.usdatReserve ?? 0} USDat · ${fl.status} — migration not pursued due to LP withdrawal-limit constraints)`
         );
       }
       if (lowItems.length > 0) {
@@ -810,6 +833,33 @@
         `${Math.round(oracle.maxApiStalenessSec / 3600)}h max age · Mode: ${vault.marketMode}`;
       document.getElementById("kv-fees").textContent =
         `${vault.vaultPaused ? "PAUSED" : "Live"} / ${vault.queuePaused ? "PAUSED" : "Live"} · ${vault.depositFeeBps}/${vault.redemptionFeeBps} bps`;
+
+      // Rolling Oracle Uptime & Liquidity History (history.jsonl)
+      const histSumEl = document.getElementById("hist-summary");
+      const histTicksEl = document.getElementById("hist-ticks");
+      if (HISTORY.length > 0) {
+        const okCount = HISTORY.filter((h) => h.oracleHealthy).length;
+        const freezeCount = HISTORY.length - okCount;
+        const uptimePct = ((okCount / HISTORY.length) * 100).toFixed(1);
+        const maxDev = Math.max(...HISTORY.map((h) => h.deviationBps ?? 0));
+        histSumEl.innerHTML =
+          `Rolling Uptime: <strong style="color:${freezeCount === 0 ? "var(--green)" : "var(--amber)"};">${uptimePct}%</strong> (${okCount}/${HISTORY.length} checks · ${freezeCount} freeze${freezeCount === 1 ? "" : "s"} · peak ${maxDev.toFixed(1)} bp)`;
+        const recent = HISTORY.slice(-48);
+        histTicksEl.innerHTML = recent
+          .map((h) => {
+            const bg = !h.oracleHealthy
+              ? "var(--red)"
+              : (h.deviationBps ?? 0) >= 70
+                ? "var(--amber)"
+                : "var(--green)";
+            const tip = `${h.ts?.slice(0, 16) || ""} UTC | #${h.block} | ${h.oracleHealthy ? "OK" : h.revertError || "FROZEN"} (${h.deviationBps ?? "—"} bps) | Curve USDC ${fmtUsd((h.curveSusUsdc || 0) + (h.curveUsdUsdc || 0))}`;
+            return `<div title="${tip}" style="flex:1; min-width:4px; border-radius:2px; background:${bg}; opacity:0.88;"></div>`;
+          })
+          .join("");
+      } else {
+        histSumEl.textContent = "Rolling Uptime Ledger: accumulating 6h checkpoints…";
+        histTicksEl.innerHTML = "";
+      }
 
       // Liquidity & Queue Cards
       document.getElementById("kv-curve-sus").textContent = fmtUsd(pools.curveSusdatUsdc.totalTvlUsd);

@@ -17,6 +17,8 @@ import {
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const OUT_PATH = path.resolve(__dirname, "../public/snapshot.json");
+const HISTORY_PATH = path.resolve(__dirname, "../public/history.jsonl");
+const MAX_HISTORY_ENTRIES = 360; // ~90 days at 6h cadence
 
 export const ADDRESSES = {
   MORPHO: "0xBBBBBbbBBb9cC5e90e3b3Af64bdAF62C37EEFFCb",
@@ -1057,9 +1059,52 @@ export async function collectSnapshot({ write = true } = {}) {
   if (write) {
     await fs.mkdir(path.dirname(OUT_PATH), { recursive: true });
     await fs.writeFile(OUT_PATH, JSON.stringify(snapshot, null, 2) + "\n", "utf8");
+    await appendHistory(snapshot);
   }
 
   return snapshot;
+}
+
+export function buildHistoryEntry(snapshot) {
+  return {
+    ts: snapshot?.meta?.generatedAt ?? new Date().toISOString(),
+    block: snapshot?.meta?.blockNumber ?? null,
+    oracleHealthy: Boolean(snapshot?.oracle?.healthy),
+    deviationBps: snapshot?.oracle?.deviationBps ?? null,
+    revertError: snapshot?.oracle?.revertError ?? null,
+    navUsd: snapshot?.vault?.sharePriceUsd ?? snapshot?.pools?.curveSusdatUsdc?.navUsedUsd ?? null,
+    netCashUsd: snapshot?.vault?.netUnencumberedUsdatUsd ?? snapshot?.vault?.usdatBalanceUsd ?? null,
+    execQueueUsd: snapshot?.vault?.queueAudit?.executablePendingUsdatUsd ?? null,
+    curveSusUsdc: snapshot?.pools?.curveSusdatUsdc?.usdcBalance ?? null,
+    curveUsdUsdc: snapshot?.pools?.curveUsdatUsdc?.usdcBalance ?? null,
+    totalBorrowUsd: snapshot?.summary?.totalMorphoBorrowUsd ?? null,
+  };
+}
+
+async function appendHistory(snapshot) {
+  const byBlock = new Map();
+  try {
+    const existing = await fs.readFile(HISTORY_PATH, "utf8");
+    for (const line of existing.split("\n")) {
+      const trimmed = line.trim();
+      if (!trimmed) continue;
+      try {
+        const obj = JSON.parse(trimmed);
+        if (obj.block) byBlock.set(obj.block, obj);
+      } catch {
+        // ignore malformed line
+      }
+    }
+  } catch {
+    // first run
+  }
+  const entry = buildHistoryEntry(snapshot);
+  if (entry.block) byBlock.set(entry.block, entry);
+  const sorted = Array.from(byBlock.values())
+    .sort((a, b) => (a.block || 0) - (b.block || 0))
+    .slice(-MAX_HISTORY_ENTRIES);
+  const content = sorted.map((r) => JSON.stringify(r)).join("\n") + "\n";
+  await fs.writeFile(HISTORY_PATH, content, "utf8");
 }
 
 if (import.meta.url === `file://${process.argv[1]}`) {
