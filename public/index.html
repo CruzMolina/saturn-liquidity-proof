@@ -932,13 +932,16 @@
       const refLines = isSus
         ? `
           <line x1="${padL}" y1="${sy(438.4)}" x2="${W - padR}" y2="${sy(438.4)}" stroke="#10b981" stroke-dasharray="5,4" stroke-width="1.5" />
-          <text x="${W - padR - 4}" y="${sy(438.4) - 5}" text-anchor="end" fill="#10b981" font-size="10" font-family="monospace">86% LLTV Bonus (438 bps)</text>
           <line x1="${padL}" y1="${sy(261.7)}" x2="${W - padR}" y2="${sy(261.7)}" stroke="#f59e0b" stroke-dasharray="5,4" stroke-width="1.5" />
-          <text x="${W - padR - 4}" y="${sy(261.7) - 5}" text-anchor="end" fill="#f59e0b" font-size="10" font-family="monospace">91.5% LLTV Bonus (262 bps)</text>
+          <line x1="${padL + 10}" y1="${padT + 10}" x2="${padL + 26}" y2="${padT + 10}" stroke="#10b981" stroke-dasharray="4,3" stroke-width="1.5" />
+          <text x="${padL + 32}" y="${padT + 13}" text-anchor="start" fill="#10b981" font-size="10" font-family="monospace">86% LLTV Bonus (438 bps)</text>
+          <line x1="${padL + 10}" y1="${padT + 26}" x2="${padL + 26}" y2="${padT + 26}" stroke="#f59e0b" stroke-dasharray="4,3" stroke-width="1.5" />
+          <text x="${padL + 32}" y="${padT + 29}" text-anchor="start" fill="#f59e0b" font-size="10" font-family="monospace">91.5% LLTV Bonus (262 bps)</text>
         `
         : `
           <line x1="${padL}" y1="${sy(25)}" x2="${W - padR}" y2="${sy(25)}" stroke="#10b981" stroke-dasharray="5,4" stroke-width="1.5" />
-          <text x="${W - padR - 4}" y="${sy(25) - 5}" text-anchor="end" fill="#10b981" font-size="10" font-family="monospace">Tight Peg Ceiling (25 bps)</text>
+          <line x1="${padL + 10}" y1="${padT + 10}" x2="${padL + 26}" y2="${padT + 10}" stroke="#10b981" stroke-dasharray="4,3" stroke-width="1.5" />
+          <text x="${padL + 32}" y="${padT + 13}" text-anchor="start" fill="#10b981" font-size="10" font-family="monospace">Tight Peg Ceiling (25 bps)</text>
         `;
 
       const dots = quotes
