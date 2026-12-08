@@ -38,6 +38,7 @@ interface IMorpho {
 
 interface IPendleMarket {
     function readTokens() external view returns (address sy, address pt, address yt);
+    function isExpired() external view returns (bool);
 }
 
 interface IPendleSY {
@@ -103,6 +104,13 @@ interface IPendleRouterV4 {
         TokenOutput calldata output,
         LimitOrderData calldata limit
     ) external returns (uint256 netTokenOut, uint256 netSyFee, uint256 netSyInterm);
+
+    function redeemPyToToken(
+        address receiver,
+        address YT,
+        uint256 netPyIn,
+        TokenOutput calldata output
+    ) external returns (uint256 netTokenOut, uint256 netSyInterm);
 }
 
 interface ICurveCryptoPool {
@@ -271,6 +279,7 @@ contract SaturnMorphoLiquidator {
         address collateralToken;
         address underlyingToken;     // SUSDAT or USDAT
         address pendleMarket;        // address(0) if spot sUSDat
+        address pendleYt;            // YT token for post-maturity redeemPyToToken
         address loanToken;
         uint256 minUnderlyingOut;
         uint256 minUsdcOut;
@@ -306,20 +315,23 @@ contract SaturnMorphoLiquidator {
 
         // Resolve collateral type (spot sUSDat vs verified Pendle PT-sUSDat / PT-USDat market)
         address underlyingToken;
+        address pendleYt;
         if (mp.collateralToken == SUSDAT) {
             if (params.pendleMarket != address(0)) revert InvalidPendleMarket(params.pendleMarket);
             underlyingToken = SUSDAT;
         } else {
             if (params.pendleMarket == address(0)) revert UnsupportedCollateral(mp.collateralToken);
-            (address sy, address pt,) = IPendleMarket(params.pendleMarket).readTokens();
+            (address sy, address pt, address yt) = IPendleMarket(params.pendleMarket).readTokens();
             if (pt != mp.collateralToken) revert InvalidPendleMarket(params.pendleMarket);
             underlyingToken = IPendleSY(sy).yieldToken();
             if (underlyingToken != SUSDAT && underlyingToken != USDAT) {
                 revert UnsupportedCollateral(mp.collateralToken);
             }
+            pendleYt = yt;
         }
 
-        // On-chain chunk clamping: prevents reverts when a partial front-run trims borrower balance
+        // On-chain chunk clamping + proportional floor scaling: prevents reverts when a partial
+        // front-run trims borrower balance while preserving proportional slippage & profit guards.
         (, uint128 liveBorrowShares, uint128 liveCollateral) =
             IMorpho(MORPHO).position(params.marketId, params.borrower);
         if (liveBorrowShares == 0 || liveCollateral == 0) revert NothingToLiquidate();
@@ -329,16 +341,29 @@ contract SaturnMorphoLiquidator {
         uint256 clampedRepaid =
             params.repaidShares > liveBorrowShares ? liveBorrowShares : params.repaidShares;
 
+        uint256 scaleNum = params.seizedAssets != 0 ? clampedSeized : clampedRepaid;
+        uint256 scaleDen = params.seizedAssets != 0 ? params.seizedAssets : params.repaidShares;
+
+        uint256 effMinUnderlyingOut =
+            scaleNum < scaleDen ? (params.minUnderlyingOut * scaleNum) / scaleDen : params.minUnderlyingOut;
+        uint256 effMinUsdcOut =
+            scaleNum < scaleDen ? (params.minUsdcOut * scaleNum) / scaleDen : params.minUsdcOut;
+        uint256 effMinLoanOut =
+            scaleNum < scaleDen ? (params.minLoanOut * scaleNum) / scaleDen : params.minLoanOut;
+        uint256 effMinProfit =
+            scaleNum < scaleDen ? (params.minProfit * scaleNum) / scaleDen : params.minProfit;
+
         uint256 startingLoanBal = IERC20(mp.loanToken).balanceOf(address(this));
         CallbackPayload memory payload = CallbackPayload({
             collateralToken: mp.collateralToken,
             underlyingToken: underlyingToken,
             pendleMarket: params.pendleMarket,
+            pendleYt: pendleYt,
             loanToken: mp.loanToken,
-            minUnderlyingOut: params.minUnderlyingOut,
-            minUsdcOut: params.minUsdcOut,
-            minLoanOut: params.minLoanOut,
-            minProfit: params.minProfit,
+            minUnderlyingOut: effMinUnderlyingOut,
+            minUsdcOut: effMinUsdcOut,
+            minLoanOut: effMinLoanOut,
+            minProfit: effMinProfit,
             coinbasePaymentWei: params.coinbasePaymentWei,
             maxUsdcForCoinbase: params.maxUsdcForCoinbase,
             startingLoanBalance: startingLoanBal
@@ -358,7 +383,7 @@ contract SaturnMorphoLiquidator {
 
         uint256 endingLoanBal = IERC20(mp.loanToken).balanceOf(address(this));
         profit = endingLoanBal - startingLoanBal;
-        if (profit < params.minProfit) revert InsufficientProfit(profit, params.minProfit);
+        if (profit < effMinProfit) revert InsufficientProfit(profit, effMinProfit);
 
         if (profit != 0) {
             mp.loanToken.safeTransfer(params.recipient, profit);
@@ -385,7 +410,8 @@ contract SaturnMorphoLiquidator {
 
         CallbackPayload memory payload = abi.decode(data, (CallbackPayload));
 
-        // 1. If Pendle PT collateral, unwind PT -> underlying (sUSDat or USDat) via Pendle Router v4
+        // 1. If Pendle PT collateral, unwind PT -> underlying via Pendle Router v4
+        //    Pre-maturity: swapExactPtForToken(); Post-maturity: redeemPyToToken() (1:1 PY redemption)
         uint256 underlyingAmount;
         if (payload.pendleMarket != address(0)) {
             uint256 seizedPt = IERC20(payload.collateralToken).balanceOf(address(this));
@@ -404,14 +430,23 @@ contract SaturnMorphoLiquidator {
                 })
             });
 
-            IPendleRouterV4.LimitOrderData memory emptyLimit;
-            (underlyingAmount,,) = IPendleRouterV4(PENDLE_ROUTER_V4).swapExactPtForToken(
-                address(this),
-                payload.pendleMarket,
-                seizedPt,
-                output,
-                emptyLimit
-            );
+            if (IPendleMarket(payload.pendleMarket).isExpired()) {
+                (underlyingAmount,) = IPendleRouterV4(PENDLE_ROUTER_V4).redeemPyToToken(
+                    address(this),
+                    payload.pendleYt,
+                    seizedPt,
+                    output
+                );
+            } else {
+                IPendleRouterV4.LimitOrderData memory emptyLimit;
+                (underlyingAmount,,) = IPendleRouterV4(PENDLE_ROUTER_V4).swapExactPtForToken(
+                    address(this),
+                    payload.pendleMarket,
+                    seizedPt,
+                    output,
+                    emptyLimit
+                );
+            }
             if (underlyingAmount < payload.minUnderlyingOut) {
                 revert InsufficientSwapOutput(underlyingAmount, payload.minUnderlyingOut);
             }

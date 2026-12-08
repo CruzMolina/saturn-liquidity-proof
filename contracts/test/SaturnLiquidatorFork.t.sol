@@ -12,6 +12,8 @@ interface Vm {
     function expectRevert(bytes4) external;
     function expectRevert(bytes calldata) external;
     function coinbase(address newCoinbase) external;
+    function warp(uint256 newTimestamp) external;
+    function mockCall(address callee, bytes calldata data, bytes calldata returnData) external;
     function startPrank(address sender) external;
     function stopPrank() external;
 }
@@ -365,11 +367,12 @@ contract SaturnLiquidatorForkTest {
         emit log_named_uint("PT_USDAT_USDT_150k_profit_USDT", profit);
     }
 
-    // ---- 7. On-Chain Chunk Clamping Proof (Partial Front-Run Resilience) ----
-    function testChunkClampingWhenRequestedExceedsRemaining() external {
+    // ---- 7. On-Chain Chunk Clamping + Proportional Floor Scaling (Partial Front-Run Resilience) ----
+    function testChunkClampingWithProportionalFloorScaling() external {
         (uint128 shares,) = _createLiquidatablePosition(MARKET_SUSDAT_USDC, 40_000e6);
 
-        // Request 2x actual borrow shares (simulating a prior searcher partially front-running) -> clamps & succeeds!
+        // Request 2x actual borrow shares WITH full 2x ($80k) slippage/profit thresholds!
+        // Contract clamps shares to live balance AND scales minUsdcOut/minLoanOut/minProfit by 50% -> succeeds!
         (, uint256 repaid, uint256 profit) = liquidator.liquidate(
             SaturnMorphoLiquidator.LiquidationParams({
                 marketId: MARKET_SUSDAT_USDC,
@@ -378,9 +381,9 @@ contract SaturnLiquidatorForkTest {
                 seizedAssets: 0,
                 repaidShares: uint256(shares) * 2,
                 minUnderlyingOut: 0,
-                minUsdcOut: 40_000e6,
-                minLoanOut: 40_000e6,
-                minProfit: 500e6,
+                minUsdcOut: 80_000e6,  // Scales proportionally to 40_000e6
+                minLoanOut: 80_000e6,  // Scales proportionally to 40_000e6
+                minProfit: 1_000e6,    // Scales proportionally to 500e6
                 coinbasePaymentWei: 0,
                 maxUsdcForCoinbase: 0,
                 maxBlock: block.number,
@@ -392,6 +395,46 @@ contract SaturnLiquidatorForkTest {
         require(remShares == 0 && repaid >= 40_000e6 && profit >= 500e6, "clamped liquidation failed");
         emit log_named_uint("CLAMPED_repaid_USDC", repaid);
         emit log_named_uint("CLAMPED_profit_USDC", profit);
+    }
+
+    // ---- 8. Post-Maturity Pendle PT Redemption Proof (After Jan 14, 2027 Expiry via redeemPyToToken) ----
+    function testPostMaturityPtUsdatRedemptionAfterExpiry() external {
+        (uint128 shares,) = _createLiquidatablePosition(MARKET_PT_USDAT_USDC, 100_000e6);
+        IMorpho.MarketParams memory mp = IMorphoFull(MORPHO).idToMarketParams(MARKET_PT_USDAT_USDC);
+        uint256 preExpiryPrice = IMorphoOracle(mp.oracle).price();
+
+        // Warp past PT-USDat-14JAN2027 maturity (1799884800) so IPendleMarket.isExpired() == true
+        VM.warp(1799884801);
+        // Keep Morpho oracle returning a valid post-maturity PT price (~$1.00) despite 37d warp staleness
+        VM.mockCall(
+            mp.oracle,
+            abi.encodeWithSelector(IMorphoOracle.price.selector),
+            abi.encode(preExpiryPrice)
+        );
+
+        (uint256 seizedPt, uint256 repaid, uint256 profit) = liquidator.liquidate(
+            SaturnMorphoLiquidator.LiquidationParams({
+                marketId: MARKET_PT_USDAT_USDC,
+                borrower: BORROWER,
+                pendleMarket: PENDLE_USDAT_MKT,
+                seizedAssets: 0,
+                repaidShares: shares,
+                minUnderlyingOut: 100_000e6,
+                minUsdcOut: 100_000e6,
+                minLoanOut: 100_000e6,
+                minProfit: 1_000e6,
+                coinbasePaymentWei: 0,
+                maxUsdcForCoinbase: 0,
+                maxBlock: block.number,
+                recipient: SEARCHER
+            })
+        );
+
+        (, uint128 remShares,) = IMorphoFull(MORPHO).position(MARKET_PT_USDAT_USDC, BORROWER);
+        require(remShares == 0, "post-maturity PT debt not cleared");
+        emit log_named_uint("POST_EXPIRY_PT_USDAT_seized_PT", seizedPt);
+        emit log_named_uint("POST_EXPIRY_PT_USDAT_repaid_USDC", repaid);
+        emit log_named_uint("POST_EXPIRY_PT_USDAT_profit_USDC", profit);
     }
 
     // ---- 8. Optional MEV Builder Coinbase ETH Tip ----

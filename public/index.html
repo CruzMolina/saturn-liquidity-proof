@@ -267,7 +267,7 @@
           <h2>1. Morpho Curator Market &amp; Exit Depth Matrix (All 5 Primary Markets Quoted)</h2>
           <div class="hint">Authoritative on-chain <code>IMorpho.market()</code> + per-market <code>oracle.price()</code> seizure math against live Curve &amp; Pendle AMM quotes</div>
         </div>
-        <a class="badge neutral" href="https://github.com/CruzMolina/saturn-liquidity-proof/blob/main/contracts/src/SaturnMorphoLiquidator.sol" target="_blank" rel="noopener noreferrer">Reference v2 Liquidator (Spot sUSDat + PT-sUSDat + PT-USDat · 12/12 Fork-Tested) ↗</a>
+        <a class="badge neutral" href="https://github.com/CruzMolina/saturn-liquidity-proof/blob/main/contracts/src/SaturnMorphoLiquidator.sol" target="_blank" rel="noopener noreferrer">Reference v2 Liquidator (Spot sUSDat + Pre/Post-Maturity PT · 13/13 Fork-Tested) ↗</a>
       </div>
       <div class="table-wrap">
         <table>
@@ -731,7 +731,7 @@
 
         calloutEl.innerHTML =
           `<strong>Curator Takeaway (Live Per-Market Clearance):</strong> ${usdcText} ` +
-          `On larger whale markets, profitable 1-tx secondary-market chunks clear <strong>${fmtExactUsd(usdtMkt?.maxSingleTxClearUsd)}</strong> on <code>sUSDat/USDT</code>, <strong>${fmtExactUsd(ptSusMkt?.maxSingleTxClearUsd)}</strong> on <code>PT-sUSDat/USDC</code>, and <strong>${fmtExactUsd(ptUsdMkt?.maxSingleTxClearUsd)}</strong> on <code>PT-USDat/USDC</code>. Pairing chunked liquidators with a standing institutional backstop is the clearest lever to raise supply caps safely.`;
+          `On larger whale markets, 1st-tx secondary-market ceilings clear <strong>${fmtExactUsd(usdtMkt?.maxSingleTxClearUsd)}</strong> on <code>sUSDat/USDT</code>, <strong>${fmtExactUsd(ptSusMkt?.maxSingleTxClearUsd)}</strong> on <code>PT-sUSDat/USDC</code>, and <strong>${fmtExactUsd(ptUsdMkt?.maxSingleTxClearUsd)}</strong> on <code>PT-USDat/USDC</code> — above Curve's available USDC reserves, larger exits rely on primary <code>USDat</code> arb refill or a standing institutional backstop.`;
       }
 
       // Oracle Panel
