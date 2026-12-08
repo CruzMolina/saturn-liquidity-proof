@@ -33,6 +33,13 @@ export const SELECTORS = {
   market: "0x5c60e39a",
   getSmartLendingEntireData: "0xe2e6c90b",
   quoteExactInputSingle: "0xc6a5026a",
+  previewRedeem: "0x4cdad506",
+  recognizedValue: "0xf694f1e0",
+  retired: "0x2eb38ae0",
+  pyIndexStored: "0xd2a3584e",
+  tokenByIndex: "0x4f6ccce7",
+  requests: "0x81d12c58",
+  isWhitelistEnabled: "0x184d69ab",
 };
 
 export const KNOWN_ERRORS = {

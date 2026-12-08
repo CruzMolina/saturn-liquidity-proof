@@ -38,6 +38,12 @@ export const ADDRESSES = {
   FLUID_DEX_49: "0xD16E6359A0CA951907E378a9eD88B08B0BC9034a",
   FLUID_SL_49: "0xdCffb1b3a1841678F1c9DE81C4C298B238bDDCeD",
   FLUID_SL_RESOLVER: "0x3E69A3Af4305b65598b228d3da70786Bd9cfeB0e",
+  PYUSDX: "0xeBDB0942cE16386Ab90718C7BD10C91CDb66b14d",
+  USDAT_FACILITY: "0x0bC305e7e13113cAEd3f5486849e9518a1cC4173",
+  STRCON_MODULE: "0x3C0f0b502aa7C2ed85620f7f52B8eFb8049b1ECf",
+  STRC_MIRROR: "0xa2Cf4B9410cEbcDCeb3cFf772aC0219F6D1105C9",
+  PT_SUSDAT_YT: "0xC38901aA77112EFC519A1F8BD501eB2F68055689",
+  PT_SUSDAT_PENDLE_FEED: "0x4B5cDfA62998d3347FEBA8374A24D6eaf99BB61E",
 };
 
 const CURATED_MORPHO_MARKETS = [
@@ -232,6 +238,7 @@ async function collectVault(rpc, blockTag) {
     totalAssetsRes,
     totalSupplyHex,
     sharePriceRes,
+    previewRedeemRes,
     usdatBalHex,
     modeHex,
     vaultPausedHex,
@@ -240,10 +247,17 @@ async function collectVault(rpc, blockTag) {
     queuePausedHex,
     queueUnclaimedUsdatHex,
     queuePendingSharesHex,
+    queueNftCountHex,
+    strconRecognizedRes,
+    mirrorRetiredRes,
+    usdatSupplyHex,
+    pyusdxInUsdatHex,
+    usdatWhitelistHex,
   ] = await Promise.all([
     rpc.tryEthCall(v, SELECTORS.totalAssets, blockTag),
     rpc.ethCall(v, SELECTORS.totalSupply, blockTag),
     rpc.tryEthCall(v, SELECTORS.convertToAssets + padUint(10n ** 18n), blockTag),
+    rpc.tryEthCall(v, SELECTORS.previewRedeem + padUint(10n ** 18n), blockTag),
     rpc.ethCall(v, SELECTORS.usdatBalance, blockTag),
     rpc.ethCall(v, SELECTORS.marketMode, blockTag),
     rpc.ethCall(v, SELECTORS.paused, blockTag),
@@ -254,11 +268,18 @@ async function collectVault(rpc, blockTag) {
     rpc.ethCall(ADDRESSES.USDAT, SELECTORS.balanceOf + padAddress(q), blockTag),
     // Pending unprocessed sUSDat shares escrowed inside WithdrawalQueueERC721
     rpc.ethCall(v, SELECTORS.balanceOf + padAddress(q), blockTag),
+    rpc.tryEthCall(q, SELECTORS.totalSupply, blockTag),
+    rpc.tryEthCall(ADDRESSES.STRCON_MODULE, SELECTORS.recognizedValue, blockTag),
+    rpc.tryEthCall(ADDRESSES.STRC_MIRROR, SELECTORS.retired, blockTag),
+    rpc.ethCall(ADDRESSES.USDAT, SELECTORS.totalSupply, blockTag),
+    rpc.ethCall(ADDRESSES.PYUSDX, SELECTORS.balanceOf + padAddress(ADDRESSES.USDAT), blockTag),
+    rpc.ethCall(ADDRESSES.USDAT, SELECTORS.isWhitelistEnabled, blockTag),
   ]);
 
   const totalAssetsUsd = totalAssetsRes.ok ? toFloat(decodeUint(totalAssetsRes.result), 6) : null;
   const totalSupplyShares = toFloat(decodeUint(totalSupplyHex), 18);
   const sharePriceUsd = sharePriceRes.ok ? toFloat(decodeUint(sharePriceRes.result), 6) : null;
+  const previewRedeemRaw = previewRedeemRes.ok ? decodeUint(previewRedeemRes.result) : null;
   const grossUsdatBalanceUsd = toFloat(decodeUint(usdatBalHex), 6);
   const marketModeNum = Number(decodeUint(modeHex));
   const redemptionFeeBps = Number(decodeUint(redFeeHex));
@@ -272,12 +293,83 @@ async function collectVault(rpc, blockTag) {
   const pendingQueueNetUsdatUsd = pendingQueueShares * navForQueue * (1 - redemptionFeeBps / 10000);
   const netUnencumberedUsdatUsd = Math.max(0, grossUsdatBalanceUsd - pendingQueueNetUsdatUsd);
 
+  // Classify active WithdrawalQueueERC721 NFTs into executable-now vs user minSharePrice limit-blocked
+  let queueAudit = null;
+  if (queueNftCountHex.ok && previewRedeemRaw !== null) {
+    try {
+      const nftCount = Number(decodeUint(queueNftCountHex.result));
+      if (nftCount > 0 && nftCount <= 400) {
+        const tokenIds = [];
+        for (let start = 0; start < nftCount; start += 25) {
+          const idxs = [];
+          for (let i = start; i < Math.min(nftCount, start + 25); i++) idxs.push(i);
+          const batch = await Promise.all(
+            idxs.map((i) => rpc.ethCall(q, SELECTORS.tokenByIndex + padUint(i), blockTag))
+          );
+          for (const hex of batch) tokenIds.push(decodeUint(hex));
+        }
+        let execCount = 0;
+        let execShares = 0;
+        let limitBlockedCount = 0;
+        let limitBlockedShares = 0;
+        let processedCount = 0;
+        for (let start = 0; start < tokenIds.length; start += 25) {
+          const slice = tokenIds.slice(start, start + 25);
+          const batch = await Promise.all(
+            slice.map((tid) => rpc.ethCall(q, SELECTORS.requests + padUint(tid), blockTag))
+          );
+          for (const hex of batch) {
+            const shares = toFloat(decodeUint(hex, 0), 18);
+            const minSharePrice = decodeUint(hex, 3);
+            const status = Number(decodeUint(hex, 4));
+            if (status === 1) {
+              if (minSharePrice > previewRedeemRaw) {
+                limitBlockedCount++;
+                limitBlockedShares += shares;
+              } else {
+                execCount++;
+                execShares += shares;
+              }
+            } else {
+              processedCount++;
+            }
+          }
+        }
+        const netShareUsd = toFloat(previewRedeemRaw, 6);
+        queueAudit = {
+          activeNfts: nftCount,
+          executablePendingCount: execCount,
+          executablePendingUsdatUsd: Number((execShares * netShareUsd).toFixed(2)),
+          limitBlockedPendingCount: limitBlockedCount,
+          limitBlockedPendingUsdatUsd: Number((limitBlockedShares * netShareUsd).toFixed(2)),
+          processedUnclaimedCount: processedCount,
+          liveNetRedeemSharePriceUsd: Number(netShareUsd.toFixed(6)),
+        };
+      }
+    } catch {
+      queueAudit = null;
+    }
+  }
+
+  const strconRecognizedUsd = strconRecognizedRes.ok
+    ? Number(toFloat(decodeUint(strconRecognizedRes.result), 6).toFixed(2))
+    : null;
+  const mirrorRetired = mirrorRetiredRes.ok ? decodeBool(mirrorRetiredRes.result) : null;
+  const usdatSupplyUsd = Number(toFloat(decodeUint(usdatSupplyHex), 6).toFixed(2));
+  const pyusdxBackingUsd = Number(toFloat(decodeUint(pyusdxInUsdatHex), 6).toFixed(2));
+
   return {
     address: v,
     withdrawalQueue: q,
     totalAssetsUsd,
     totalSupplyShares,
     sharePriceUsd,
+    strconRecognizedUsd,
+    strconPct:
+      strconRecognizedUsd !== null && totalAssetsUsd && totalAssetsUsd > 0
+        ? Number(((strconRecognizedUsd / totalAssetsUsd) * 100).toFixed(2))
+        : null,
+    strcMirrorRetired: mirrorRetired,
     grossUsdatBalanceUsd: Number(grossUsdatBalanceUsd.toFixed(2)),
     grossUsdatPct:
       totalAssetsUsd && totalAssetsUsd > 0
@@ -291,6 +383,17 @@ async function collectVault(rpc, blockTag) {
       totalAssetsUsd && totalAssetsUsd > 0
         ? Number(((netUnencumberedUsdatUsd / totalAssetsUsd) * 100).toFixed(2))
         : null,
+    queueAudit,
+    usdatBacking: {
+      address: ADDRESSES.USDAT,
+      pyusdxAddress: ADDRESSES.PYUSDX,
+      facilityAddress: ADDRESSES.USDAT_FACILITY,
+      usdatSupplyUsd,
+      pyusdxBalanceUsd: pyusdxBackingUsd,
+      backingRatioPct:
+        usdatSupplyUsd > 0 ? Number(((pyusdxBackingUsd / usdatSupplyUsd) * 100).toFixed(4)) : null,
+      whitelistEnabled: decodeBool(usdatWhitelistHex),
+    },
     marketMode: MARKET_MODE_NAMES[marketModeNum] || `Mode(${marketModeNum})`,
     marketModeCode: marketModeNum,
     vaultPaused: decodeBool(vaultPausedHex),
@@ -704,6 +807,18 @@ async function collectMorpho(rpc, sharePriceUsd, blockTag, blockTimestamp) {
     positionsByMarket = {};
   }
 
+  // Also read PT-sUSDat Pendle TWAP feed + YT pyIndexStored so PT-sUSDat's exact -5.5% ConstantOracle 0.945 haircut is transparent!
+  const [ptSusPendleRoundRes, ptSusPyIdxRes] = await Promise.all([
+    rpc.tryEthCall(ADDRESSES.PT_SUSDAT_PENDLE_FEED, SELECTORS.latestRoundData, blockTag),
+    rpc.tryEthCall(ADDRESSES.PT_SUSDAT_YT, SELECTORS.pyIndexStored, blockTag),
+  ]);
+  const ptSusPendleTwapUsd = ptSusPendleRoundRes.ok
+    ? Number(toFloat(decodeInt(ptSusPendleRoundRes.result, 1), 18).toFixed(6))
+    : null;
+  const ptSusPyIndex = ptSusPyIdxRes.ok
+    ? Number(toFloat(decodeUint(ptSusPyIdxRes.result), 6).toFixed(6))
+    : null;
+
   const markets = [];
 
   for (let i = 0; i < CURATED_MORPHO_MARKETS.length; i++) {
@@ -723,7 +838,9 @@ async function collectMorpho(rpc, sharePriceUsd, blockTag, blockTimestamp) {
     const oracleVsNavPct =
       cfg.collateralKind === "sUSDat" && oc.oraclePriceUsd && sharePriceUsd
         ? Number((((oc.oraclePriceUsd - sharePriceUsd) / sharePriceUsd) * 100).toFixed(2))
-        : null;
+        : cfg.collateralKind === "PT-sUSDat" && oc.oraclePriceUsd && ptSusPendleTwapUsd
+          ? Number((((oc.oraclePriceUsd - ptSusPendleTwapUsd) / ptSusPendleTwapUsd) * 100).toFixed(2))
+          : null;
 
     const daysToExpiry = cfg.ptExpiry
       ? Math.max(0, Math.round((new Date(cfg.ptExpiry).getTime() - blockTimestamp * 1000) / 86400000))
@@ -815,6 +932,8 @@ async function collectMorpho(rpc, sharePriceUsd, blockTag, blockTimestamp) {
       oracleError: oc.oracleError,
       oraclePriceUsd: oc.oraclePriceUsd !== null ? Number(oc.oraclePriceUsd.toFixed(6)) : null,
       oracleVsNavPct,
+      pendleTwapUsd: cfg.collateralKind === "PT-sUSDat" ? ptSusPendleTwapUsd : null,
+      pendlePyIndex: cfg.collateralKind === "PT-sUSDat" ? ptSusPyIndex : null,
       lltvPct: Number((cfg.lltv * 100).toFixed(1)),
       liquidationBonusBps: bonusBps,
       ptExpiry: cfg.ptExpiry ?? null,
@@ -889,6 +1008,7 @@ export async function collectSnapshot({ write = true } = {}) {
 
   const usdcMkt = susdatMorpho.find((m) => m.loanSymbol === "USDC");
   const usdtMkt = susdatMorpho.find((m) => m.loanSymbol === "USDT");
+  const ptUsdatUsdcMkt = ptUsdatMorpho.find((m) => m.loanSymbol === "USDC");
 
   const pendleSusdat = pendle.find((p) => p.name === "sUSDat");
   const ptSusdatMarket = ptSusdatMorpho[0];
@@ -923,6 +1043,7 @@ export async function collectSnapshot({ write = true } = {}) {
       ptUsdatMorphoBorrowUsd: Number(ptUsdatMorpho.reduce((s, m) => s + m.borrowUsd, 0).toFixed(2)),
       maxCurveClearUsdcMarketUsd: usdcMkt?.maxSingleTxClearUsd ?? null,
       maxCurveClearUsdtMarketUsd: usdtMkt?.maxSingleTxClearUsd ?? null,
+      maxCurveClearPtUsdatUsdcUsd: ptUsdatUsdcMkt?.maxSingleTxClearUsd ?? null,
       organicCarrySpreadBps,
       pendleSusdatImpliedApyPct: pendleSusdat?.impliedApyPct ?? null,
     },
