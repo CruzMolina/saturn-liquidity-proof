@@ -244,18 +244,18 @@
         <div class="kpi-sub" id="kpi-netcash-sub">Gross − Pending Queue</div>
       </div>
       <div class="card">
-        <div class="kpi-label">Max 1-Tx Curve Liquidation</div>
-        <div class="kpi-val" id="kpi-maxclear">—</div>
-        <div class="kpi-sub" id="kpi-maxclear-sub">Per-market live oracle math</div>
+        <div class="kpi-label">sUSDat Credit Borrow (STRCon)</div>
+        <div class="kpi-val" id="kpi-sus-borrow">—</div>
+        <div class="kpi-sub" id="kpi-sus-borrow-sub">1-tx Curve ceiling &amp; pool depth</div>
       </div>
       <div class="card">
-        <div class="kpi-label">Morpho Active Borrow</div>
-        <div class="kpi-val" id="kpi-borrow">—</div>
-        <div class="kpi-sub" id="kpi-borrow-sub">On-chain IMorpho.market()</div>
+        <div class="kpi-label">PT-USDat Borrow (PYUSDx 1:1)</div>
+        <div class="kpi-val" id="kpi-usd-borrow">—</div>
+        <div class="kpi-sub" id="kpi-usd-borrow-sub">1-tx Curve ceiling &amp; PYUSDx backing</div>
       </div>
       <div class="card">
-        <div class="kpi-label">PT-sUSDat Carry Spread</div>
-        <div class="kpi-val" id="kpi-spread" style="color: var(--green);">—</div>
+        <div class="kpi-label">PT-sUSDat Pre-Kink Carry</div>
+        <div class="kpi-val" id="kpi-spread" style="color: var(--amber);">—</div>
         <div class="kpi-sub" id="kpi-spread-sub">Pendle implied vs Morpho borrow</div>
       </div>
     </div>
@@ -321,11 +321,12 @@
         <div class="section-head">
           <div>
             <h2>2. Executable Secondary Exit Curves (On-Chain eth_call)</h2>
-            <div class="hint">Real Curve <code>get_dy</code> slippage vs vault NAV (per-market oracle haircuts provide extra liquidation buffer)</div>
+            <div class="hint">Real Curve <code>get_dy</code> slippage vs vault NAV (*excludes <code>sUSDat/USDC</code>'s -5.5% <code>ConstantOracle</code> haircut — see Section 1 for oracle-adjusted 1-tx ceilings)</div>
           </div>
-          <div style="display:flex; gap:6px;">
+          <div style="display:flex; gap:6px; flex-wrap:wrap;">
             <button class="btn active" id="tab-susdat" onclick="selectPool('susdat')">sUSDat/USDC</button>
             <button class="btn" id="tab-usdat" onclick="selectPool('usdat')">USDat/USDC</button>
+            <button class="btn active" id="btn-zoom-exec" onclick="toggleChartZoom()" title="Toggle between executable zone and full $1M depth curve">Zoom ≤$250k</button>
           </div>
         </div>
         <div class="chart-box" id="slippage-chart"></div>
@@ -434,8 +435,12 @@
     <div class="section card">
       <div class="section-head">
         <div>
-          <h2>5. Realistic Looping &amp; Carry Simulator (Enforces Idle Caps, IRM Kink, Oracle Haircut &amp; Live Curve Slippage)</h2>
-          <div class="hint">Models post-trade AdaptiveCurveIRM borrow rate spikes, live executable Curve exit impact (excludes Pendle AMM leg on PT), and PT maturity constraints</div>
+          <h2>5. Realistic Looping &amp; Carry Simulator (Enforces Idle Caps, IRM Kink, Oracle Haircut &amp; Exit Slippage)</h2>
+          <div class="hint">Models post-trade AdaptiveCurveIRM borrow rate spikes, oracle-vs-spot haircuts, and instant Curve vs. queued/maturity exits (excludes Pendle AMM leg on PT)</div>
+        </div>
+        <div style="display:flex; gap:6px;">
+          <button class="btn active" id="sim-exit-curve" onclick="setSimExitMode('curve')">Instant Curve Exit</button>
+          <button class="btn" id="sim-exit-queue" onclick="setSimExitMode('queue')">Queue / Maturity Exit</button>
         </div>
       </div>
 
@@ -505,6 +510,8 @@
     let SNAP = null;
     let HISTORY = [];
     let ACTIVE_POOL = "susdat";
+    let CHART_ZOOM_EXEC = true;
+    let SIM_EXIT_MODE = "curve";
     const IS_LOCAL_HOST =
       window.location.hostname === "127.0.0.1" ||
       window.location.hostname === "localhost";
@@ -639,23 +646,26 @@
       document.getElementById("kpi-netcash-sub").textContent =
         `${vault.netUnencumberedPct ?? "—"}% net · Gross ${fmtUsd(vault.grossUsdatBalanceUsd)} − Queue ${fmtUsd(vault.pendingQueueEstUsdatUsd)}`;
 
-      document.getElementById("kpi-maxclear").textContent =
-        summary.maxCurveClearPtUsdatUsdcUsd ? fmtUsd(summary.maxCurveClearPtUsdatUsdcUsd) : fmtUsd(summary.maxCurveClearUsdcMarketUsd);
-      document.getElementById("kpi-maxclear-sub").textContent =
-        `PT-USDat/USDC · ${fmtUsd(summary.maxCurveClearUsdcMarketUsd)} sUSDat/USDC · ${fmtUsd(summary.maxCurveClearUsdtMarketUsd)} USDT`;
+      const susTotalBorrow = (summary.susdatMorphoBorrowUsd || 0) + (summary.ptSusdatMorphoBorrowUsd || 0);
+      document.getElementById("kpi-sus-borrow").textContent = fmtUsd(susTotalBorrow);
+      document.getElementById("kpi-sus-borrow-sub").textContent =
+        `1-tx Curve: ${fmtUsd(summary.maxCurveClearUsdcMarketUsd)} USDC · ${fmtUsd(summary.maxCurveClearUsdtMarketUsd)} USDT`;
 
-      document.getElementById("kpi-borrow").textContent = fmtUsd(summary.totalMorphoBorrowUsd);
-      document.getElementById("kpi-borrow-sub").textContent =
-        `sUSDat ${fmtUsd(summary.susdatMorphoBorrowUsd)} · PT ${fmtUsd(summary.ptSusdatMorphoBorrowUsd + summary.ptUsdatMorphoBorrowUsd)}`;
+      document.getElementById("kpi-usd-borrow").textContent = fmtUsd(summary.ptUsdatMorphoBorrowUsd);
+      document.getElementById("kpi-usd-borrow-sub").textContent =
+        `1-tx Curve: ${fmtUsd(summary.maxCurveClearPtUsdatUsdcUsd)} · ${vault.usdatBacking ? fmtUsd(vault.usdatBacking.pyusdxBalanceUsd) + " PYUSDx 1:1" : "1:1 PYUSDx"}`;
 
       const ptSusKpi = morphoMarkets.find((m) => m.collateralKind === "PT-sUSDat");
       const preKinkUsd = ptSusKpi
         ? Math.max(0, ptSusKpi.supplyUsd * 0.9 - ptSusKpi.borrowUsd)
         : null;
-      document.getElementById("kpi-spread").textContent =
+      const spreadEl = document.getElementById("kpi-spread");
+      spreadEl.textContent =
         summary.organicCarrySpreadBps !== null ? `+${summary.organicCarrySpreadBps} bps` : "—";
+      spreadEl.style.color =
+        preKinkUsd !== null && preKinkUsd < 100000 ? "var(--amber)" : "var(--green)";
       document.getElementById("kpi-spread-sub").textContent =
-        `Pendle ${summary.pendleSusdatImpliedApyPct ?? "—"}% · ${preKinkUsd !== null ? fmtUsd(preKinkUsd) + " pre-kink" : "Morpho USDC"}`;
+        `${preKinkUsd !== null ? "Only " + fmtUsd(preKinkUsd) + " pre-kink" : "Morpho USDC"} · Pendle ${summary.pendleSusdatImpliedApyPct ?? "—"}%`;
 
       // Morpho Primary Matrix (demote low-TVL dust markets into drawer)
       const primaryMarkets = morphoMarkets.filter((m) => m.primary !== false && m.borrowUsd >= 5000);
@@ -732,7 +742,7 @@
       }
       if (fl) {
         lowItems.push(
-          `• <a href="https://etherscan.io/address/${fl.fslAddress}" target="_blank" rel="noopener noreferrer">Fluid DEX 49 / fSL49 (USDat/USDC)</a>: ${fl.totalTvlUsd !== null ? "$" + fl.totalTvlUsd.toFixed(2) : "—"} Liquidity Layer reserves ($${fl.usdcReserve ?? 0} USDC / $${fl.usdatReserve ?? 0} USDat · ${fl.status} — migration not pursued due to LP withdrawal-limit constraints)`
+          `• <a href="https://etherscan.io/address/${fl.fslAddress}" target="_blank" rel="noopener noreferrer">Fluid DEX 49 / fSL49 (USDat/USDC)</a>: ${fl.totalTvlUsd !== null ? "$" + fl.totalTvlUsd.toFixed(2) : "—"} Liquidity Layer reserves ($${fl.usdcReserve ?? 0} USDC / $${fl.usdatReserve ?? 0} USDat · ${fl.status})`
         );
       }
       if (lowItems.length > 0) {
@@ -926,15 +936,34 @@
       renderPoolView();
     }
 
+    function toggleChartZoom() {
+      CHART_ZOOM_EXEC = !CHART_ZOOM_EXEC;
+      const btn = document.getElementById("btn-zoom-exec");
+      btn.classList.toggle("active", CHART_ZOOM_EXEC);
+      btn.textContent = CHART_ZOOM_EXEC ? "Zoom ≤$250k" : "Full Depth";
+      renderPoolView();
+    }
+
+    function setSimExitMode(mode) {
+      SIM_EXIT_MODE = mode;
+      document.getElementById("sim-exit-curve").classList.toggle("active", mode === "curve");
+      document.getElementById("sim-exit-queue").classList.toggle("active", mode === "queue");
+      renderSim();
+    }
+
     function renderPoolView() {
       if (!SNAP) return;
       const isSus = ACTIVE_POOL === "susdat";
-      const quotes = isSus ? SNAP.pools.curveSusdatUsdc.quotes : SNAP.pools.curveUsdatUsdc.quotes;
+      const allQuotes = isSus ? SNAP.pools.curveSusdatUsdc.quotes : SNAP.pools.curveUsdatUsdc.quotes;
+      const chartQuotes = CHART_ZOOM_EXEC
+        ? allQuotes.filter((q) => q.notionalUsd <= (isSus ? 250000 : 350000))
+        : allQuotes;
+      const quotes = chartQuotes.length >= 2 ? chartQuotes : allQuotes;
 
-      document.getElementById("col-h4").textContent = isSus ? "86% LLTV (NAV)" : "Peg (<25 bps)";
-      document.getElementById("col-h5").textContent = isSus ? "91.5% LLTV (NAV)" : "Inside USDC Depth";
+      document.getElementById("col-h4").textContent = isSus ? "86% LLTV (At NAV)" : "Peg (<25 bps)";
+      document.getElementById("col-h5").textContent = isSus ? "91.5% LLTV (At NAV*)" : "Inside USDC Depth";
 
-      document.getElementById("quotes-tbody").innerHTML = quotes
+      document.getElementById("quotes-tbody").innerHTML = allQuotes
         .map((q) => {
           const b4 = isSus
             ? q.clears86LltvAtNav ? `<span class="badge green">PASS</span>` : `<span class="badge red">EXCEEDS</span>`
@@ -1048,6 +1077,15 @@
 
       document.getElementById("sim-yield").value = defYield.toFixed(2);
       document.getElementById("sim-yield-hint").textContent = yieldHint;
+
+      // Auto-size default equity to fit comfortably inside live pre-kink headroom at 3.0x leverage
+      const preKinkBorrow = Math.max(0, (m.supplyUsd || 0) * 0.9 - (m.borrowUsd || 0));
+      const levNow = Number(document.getElementById("sim-lev").value) || 3;
+      if (levNow > 1) {
+        const fitEquity = Math.floor(((preKinkBorrow * 0.8) / (levNow - 1)) / 1000) * 1000;
+        const clampedDefault = Math.max(5000, Math.min(50000, fitEquity || 5000));
+        document.getElementById("sim-equity").value = clampedDefault;
+      }
       renderSim();
     }
 
@@ -1055,7 +1093,7 @@
       if (!SNAP) return;
       const mid = document.getElementById("sim-market").value;
       const m = SNAP.morphoMarkets.find((x) => x.marketId === mid) || SNAP.morphoMarkets[0];
-      const equity = Math.max(1000, Number(document.getElementById("sim-equity").value) || 50000);
+      const equity = Math.max(1000, Number(document.getElementById("sim-equity").value) || 10000);
       const yApy = Number(document.getElementById("sim-yield").value) || 0;
       const lev = Number(document.getElementById("sim-lev").value) || 1;
       document.getElementById("sim-lev-lbl").textContent = `${lev.toFixed(1)}x`;
@@ -1063,10 +1101,16 @@
       const totalCollat = equity * lev;
       const totalBorrow = equity * (lev - 1);
       const idleAvail = m.idleLiquidityUsd || 0;
+      const preKinkBorrowAvail = Math.max(0, (m.supplyUsd || 0) * 0.9 - (m.borrowUsd || 0));
+      const maxPreKinkEq = lev > 1 ? preKinkBorrowAvail / (lev - 1) : Infinity;
       const exceedsIdle = totalBorrow > idleAvail;
 
       document.getElementById("sim-idle-hint").textContent =
-        `Live idle ${m.loanSymbol}: ${fmtUsd(idleAvail)} (${m.utilizationPct.toFixed(1)}% util)`;
+        `Live idle ${m.loanSymbol}: ${fmtUsd(idleAvail)} · Pre-kink headroom: ${fmtUsd(preKinkBorrowAvail)}`;
+      document.getElementById("sim-eq-hint").textContent =
+        Number.isFinite(maxPreKinkEq)
+          ? `Max pre-kink equity @ ${lev.toFixed(1)}x: ${fmtUsd(maxPreKinkEq)}`
+          : "1.0x unlevered (zero borrow)";
 
       // Post-trade Morpho AdaptiveCurveIRM utilization & borrow rate
       const postUtil = m.supplyUsd > 0 ? Math.min(0.999, (m.borrowUsd + Math.min(totalBorrow, idleAvail)) / m.supplyUsd) : 0;
@@ -1100,11 +1144,14 @@
       const underwaterOnEntry = totalBorrow > 0 && hf <= 1.0;
       const cushionPct = totalBorrow > 0 ? Math.max(0, (1 - 1 / hf) * 100) : 100;
 
-      // Live interpolated Curve exit slippage + entry friction
+      // Live exit friction: Instant Curve exit vs. Primary Queue / Maturity exit
       const isSusUnderlying = m.collateralKind === "sUSDat" || m.collateralKind === "PT-sUSDat";
       const targetCurvePool = isSusUnderlying ? SNAP.pools.curveSusdatUsdc : SNAP.pools.curveUsdatUsdc;
-      const exceedsCurveUsdc = totalCollat > (targetCurvePool?.usdcBalance || 0);
-      const exitSlipBps = interpolateSlippageBps(targetCurvePool.quotes, totalCollat);
+      const isQueueExit = SIM_EXIT_MODE === "queue";
+      const exceedsCurveUsdc = !isQueueExit && totalCollat > (targetCurvePool?.usdcBalance || 0);
+      const exitSlipBps = isQueueExit
+        ? (isSusUnderlying ? (SNAP.vault.redemptionFeeBps ?? 10) : 0)
+        : interpolateSlippageBps(targetCurvePool.quotes, totalCollat);
       const entryFrictionBps = m.collateralKind === "sUSDat" ? (SNAP.vault.depositFeeBps ?? 0) : 15;
       const roundTripBps = entryFrictionBps + exitSlipBps;
 
@@ -1187,7 +1234,9 @@
       beEl.style.color = exceedsCurveUsdc || pastExpiry || !Number.isFinite(breakevenDays) ? "var(--red)" : "var(--text)";
       document.getElementById("sim-fee-note").textContent = exceedsCurveUsdc
         ? `Exceeds ${fmtUsd(targetCurvePool.usdcBalance)} Curve USDC depth`
-        : `${Math.round(roundTripBps)}bp (${Math.round(exitSlipBps)}bp live Curve)${m.daysToExpiry !== null ? ` · Exp ${m.daysToExpiry}d` : ""}`;
+        : isQueueExit
+          ? `${Math.round(roundTripBps)}bp (${isSusUnderlying ? (SNAP.vault.redemptionFeeBps ?? 10) + "bp queue exit" : "1:1 maturity USDat"})${m.daysToExpiry !== null ? ` · Exp ${m.daysToExpiry}d` : ""}`
+          : `${Math.round(roundTripBps)}bp (${Math.round(exitSlipBps)}bp live Curve)${m.daysToExpiry !== null ? ` · Exp ${m.daysToExpiry}d` : ""}`;
     }
 
     loadSnapshot();
