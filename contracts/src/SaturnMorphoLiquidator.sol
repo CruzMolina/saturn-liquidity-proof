@@ -332,6 +332,9 @@ contract SaturnMorphoLiquidator {
 
         // On-chain chunk clamping + proportional floor scaling: prevents reverts when a partial
         // front-run trims borrower balance while preserving proportional slippage & profit guards.
+        // Note: `coinbasePaymentWei` / `maxUsdcForCoinbase` are intentionally NOT scaled — if a
+        // searcher sets a fixed ETH builder tip alongside tight `minLoanOut` / `minProfit` and gets
+        // partially clamped, the tx conservatively reverts rather than overpaying the builder.
         (, uint128 liveBorrowShares, uint128 liveCollateral) =
             IMorpho(MORPHO).position(params.marketId, params.borrower);
         if (liveBorrowShares == 0 || liveCollateral == 0) revert NothingToLiquidate();

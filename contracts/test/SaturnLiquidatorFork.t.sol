@@ -437,7 +437,7 @@ contract SaturnLiquidatorForkTest {
         emit log_named_uint("POST_EXPIRY_PT_USDAT_profit_USDC", profit);
     }
 
-    // ---- 8. Optional MEV Builder Coinbase ETH Tip ----
+    // ---- 9. Optional MEV Builder Coinbase ETH Tip ----
     function testCoinbaseBuilderTipPayment() external {
         (uint128 shares,) = _createLiquidatablePosition(MARKET_SUSDAT_USDC, 50_000e6);
         VM.coinbase(BUILDER);
@@ -466,7 +466,7 @@ contract SaturnLiquidatorForkTest {
         require(IERC20(liquidator.USDC()).balanceOf(SEARCHER) == profit, "searcher profit mismatch");
     }
 
-    // ---- 9–12. Safety Reverts ----
+    // ---- 10–13. Safety Reverts ----
     function testUnprofitableLiquidationRevertsCleanly() external {
         (uint128 shares,) = _createLiquidatablePosition(MARKET_SUSDAT_USDC, 50_000e6);
         VM.expectRevert();
