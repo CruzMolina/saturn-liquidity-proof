@@ -303,7 +303,7 @@
     <div class="section three-col">
       <div class="note-box">
         <strong id="note-nav-title">Why sUSDat NAV Moves With STRC (Not a Stablecoin Depeg)</strong>
-        <span id="note-backing-body"><code>USDat</code> is backed 1:1 on-chain by <code>PYUSDx</code> (whitelisted primary wrap/unwrap via Saturn's swap facility). <code>sUSDat</code> is a mark-to-market credit vault backed by Ondo <code>STRCon</code> (Strategy's perpetual preferred stock <code>STRC</code>) plus liquid <code>USDat</code>.</span>
+        <span id="note-backing-body"><code>USDat</code> is backed 1:1 on-chain by <code>PYUSDx</code> (whitelisted primary <code>USDat↔PYUSDx</code> wrap/unwrap via Saturn's swap facility; <code>PYUSDx↔PYUSD</code> redemption is MoonPay <code>ISSUER_ROLE</code> / KYB-gated with no mainnet <code>PYUSDx</code> DEX pool). <code>sUSDat</code> is a mark-to-market credit vault backed by Ondo <code>STRCon</code> (Strategy's perpetual preferred stock <code>STRC</code>) plus liquid <code>USDat</code>.</span>
       </div>
       <div class="note-box">
         <strong>Why sUSDat/USDC &amp; PT-sUSDat Oracles Mark -5.5% Below Spot</strong>
@@ -776,7 +776,7 @@
         calloutEl.innerHTML =
           `<strong>Curator Takeaway (Live Per-Market Clearance):</strong> ${usdcText} ` +
           `On larger whale markets, 1st-tx secondary-market ceilings clear <strong>${fmtExactUsd(usdtMkt?.maxSingleTxClearUsd)}</strong> on <code>sUSDat/USDT</code>, <strong>${fmtExactUsd(ptSusMkt?.maxSingleTxClearUsd)}</strong> on <code>PT-sUSDat/USDC</code>, and <strong>${fmtExactUsd(ptUsdMkt?.maxSingleTxClearUsd)}</strong> on <code>PT-USDat/USDC</code> — above Curve's available USDC reserves, larger exits rely on primary <code>USDat</code> arb refill or a standing institutional backstop. ` +
-          `<span style="color:var(--muted);">(Shared-pool note: <code>sUSDat</code> + <code>PT-sUSDat</code> markets share the same <strong>${fmtUsd(pools.curveSusdatUsdc.usdcBalance)}</strong> Curve <code>sUSDat/USDC</code> pool and <code>PT-USDat</code> USDC/USDT markets share the same <strong>${fmtUsd(pools.curveUsdatUsdc.usdcBalance)}</strong> Curve <code>USDat/USDC</code> pool — ceilings are not additive in a simultaneous cascade.)</span>`;
+          `<span style="color:var(--muted);">(Shared-pool &amp; Pendle cap note: <code>sUSDat</code> + <code>PT-sUSDat</code> markets share the same <strong>${fmtUsd(pools.curveSusdatUsdc.usdcBalance)}</strong> Curve <code>sUSDat/USDC</code> pool and <code>PT-USDat</code> USDC/USDT markets share the same <strong>${fmtUsd(pools.curveUsdatUsdc.usdcBalance)}</strong> Curve <code>USDat/USDC</code> pool — ceilings are not additive in a simultaneous cascade; pre-maturity PT swaps are additionally bounded by Pendle AMM's 96% <code>MarketProportionTooHigh</code> cap until 1:1 maturity redemption.)</span>`;
       }
 
       // Dynamic Context Strip (100% live on-chain receipts — zero stale hardcoded copy)
@@ -788,7 +788,7 @@
       const ub = vault.usdatBacking;
       const backingParts = [];
       if (ub?.pyusdxBalanceUsd) {
-        backingParts.push(`<code>USDat</code> (${fmtUsd(ub.usdatSupplyUsd)}) is backed <strong>${ub.backingRatioPct?.toFixed(2)}% 1:1 on-chain</strong> by <code>PYUSDx</code> (${ub.whitelistEnabled ? "whitelisted" : "open"} primary wrap/unwrap via <a href="https://etherscan.io/address/${ub.facilityAddress}" target="_blank" rel="noopener noreferrer"><code>swapFacility</code></a>).`);
+        backingParts.push(`<code>USDat</code> (${fmtUsd(ub.usdatSupplyUsd)}) is backed <strong>${ub.backingRatioPct?.toFixed(2)}% 1:1 on-chain</strong> by <code>PYUSDx</code> (${ub.whitelistEnabled ? "whitelisted" : "open"} primary <code>USDat↔PYUSDx</code> via <a href="https://etherscan.io/address/${ub.facilityAddress}" target="_blank" rel="noopener noreferrer"><code>swapFacility</code></a>; <code>PYUSDx↔PYUSD</code> redemption is MoonPay <code>ISSUER_ROLE</code> / KYB-gated with no mainnet <code>PYUSDx</code> DEX pool).`);
       }
       if (vault.strconRecognizedUsd !== null && vault.strconRecognizedUsd !== undefined) {
         backingParts.push(`<code>sUSDat</code> holds <strong>${vault.strconPct}% live Ondo <code>STRCon</code></strong> (${fmtUsd(vault.strconRecognizedUsd)}) + <strong>${vault.grossUsdatPct}% liquid <code>USDat</code></strong> (${fmtUsd(vault.grossUsdatBalanceUsd)})${vault.strcMirrorRetired ? "; legacy off-chain mirror is retired" : ""}.`);
