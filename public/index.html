@@ -840,10 +840,13 @@
       if (HISTORY.length > 0) {
         const okCount = HISTORY.filter((h) => h.oracleHealthy).length;
         const freezeCount = HISTORY.length - okCount;
-        const uptimePct = ((okCount / HISTORY.length) * 100).toFixed(1);
         const maxDev = Math.max(...HISTORY.map((h) => h.deviationBps ?? 0));
+        const t0 = new Date(HISTORY[0].ts).getTime();
+        const t1 = new Date(HISTORY[HISTORY.length - 1].ts).getTime();
+        const spanHrs = Number.isFinite(t1 - t0) && t1 > t0 ? Math.max(1, Math.round((t1 - t0) / 3600000)) : 0;
+        const spanLabel = spanHrs >= 48 ? `${(spanHrs / 24).toFixed(1)}d` : `${spanHrs}h`;
         histSumEl.innerHTML =
-          `Rolling Uptime: <strong style="color:${freezeCount === 0 ? "var(--green)" : "var(--amber)"};">${uptimePct}%</strong> (${okCount}/${HISTORY.length} checks · ${freezeCount} freeze${freezeCount === 1 ? "" : "s"} · peak ${maxDev.toFixed(1)} bp)`;
+          `Observed Checks (<span style="color:var(--text);">${spanLabel}</span>): <strong style="color:${freezeCount === 0 ? "var(--green)" : "var(--amber)"};">${okCount}/${HISTORY.length} OK</strong> · ${freezeCount} freeze${freezeCount === 1 ? "" : "s"} · peak ${maxDev.toFixed(1)} bp`;
         const recent = HISTORY.slice(-48);
         histTicksEl.innerHTML = recent
           .map((h) => {
