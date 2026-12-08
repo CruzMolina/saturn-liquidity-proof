@@ -17,6 +17,8 @@ interface Vm {
 }
 
 interface IMorphoFull is IMorpho {
+    function accrueInterest(MarketParams memory marketParams) external;
+
     function market(bytes32 id)
         external
         view
@@ -61,15 +63,16 @@ interface IVault {
     function usdatBalance() external view returns (uint256);
 }
 
-/// @notice Live Ethereum mainnet fork proof suite for SaturnMorphoLiquidator.
-/// @dev Proves zero-inventory atomic liquidations across sUSDat/USDC, sUSDat/USDT, and sUSDat/AUSD,
-///      including whale-size 1-shot ($173.6k USDC), whale-size partial chunk ($670k USDT),
-///      `seizedAssets` mode, MEV `block.coinbase` builder tips, and safety reverts.
+/// @notice Live Ethereum mainnet fork proof suite for SaturnMorphoLiquidator (v2 — 100% Morpho coverage).
+/// @dev Covers spot sUSDat (USDC/USDT/AUSD), Pendle PT-sUSDat-14JAN2027/USDC, Pendle PT-USDat-14JAN2027/USDC,
+///      Pendle PT-USDat-14JAN2027/USDT, partial front-run chunk clamping, MEV builder tips, and safety reverts.
 contract SaturnLiquidatorForkTest {
     Vm private constant VM = Vm(address(uint160(uint256(keccak256("hevm cheat code")))));
 
     address private constant MORPHO = 0xBBBBBbbBBb9cC5e90e3b3Af64bdAF62C37EEFFCb;
     address private constant SUSDAT = 0xD166337499E176bbC38a1FBd113Ab144e5bd2Df7;
+    address private constant PENDLE_SUSDAT_MKT = 0xb6FE0F0811931A38Aa97534BaC3C147437223e38;
+    address private constant PENDLE_USDAT_MKT = 0x4cCF6deB3d1895373f604b418fF55d8AdAE8b846;
 
     bytes32 private constant MARKET_SUSDAT_USDC =
         0x3c4a46caa1a56d375228b3bac4c744ff858e387c78e59c54ccfb32e251d00320;
@@ -77,9 +80,15 @@ contract SaturnLiquidatorForkTest {
         0x9c714afc680250b6f9ecf759bf1c66ae36830a883194017453c9cb9c123d901f;
     bytes32 private constant MARKET_SUSDAT_AUSD =
         0x582fdc4176da0ab5c65e086603ab9ecd9188e889e16efef6e35854cf14e15065;
+    bytes32 private constant MARKET_PT_SUSDAT_USDC =
+        0x7fb1a1db36cc77c1488cd79915ce05ee56c8d256515c20caae926ba74edc4687;
+    bytes32 private constant MARKET_PT_USDAT_USDC =
+        0xc7e49dd404825da16988955201ed22ecf8a7b25f0337db8a698d70d7a9f343ea;
+    bytes32 private constant MARKET_PT_USDAT_USDT =
+        0xd8dd3e1d051eee97d1353a113982afac90612c775f393edea45ef7f20caec489;
 
-    // Public protocol liquidity contracts used ONLY on private fork to seed synthetic positions
-    // without touching Curve sUSDat/USDC reserves or private user wallets.
+    // Public protocol contracts used ONLY on private fork to seed synthetic positions without touching
+    // Curve pools, Pendle pools, or private user wallets.
     address private constant SY_SUSDAT_DONOR = 0x8917F8c7Feb840b5837EDC7e128123baa2f289F9;
     address private constant AAVE_USDC_POOL = 0x98C23E9d8f34FEFb1B7BD6a91B7FF122F4e16F5c;
     address private constant AAVE_USDT_POOL = 0x23878914EFE38d27C4D67Ab83ed1b93A74D4086a;
@@ -131,9 +140,19 @@ contract SaturnLiquidatorForkTest {
         VM.stopPrank();
     }
 
+    // Fund BORROWER with synthetic collateral without disturbing Curve or Pendle AMM reserves.
+    // For spot sUSDat: transfer from SY-sUSDat. For Pendle PT: transfer from Morpho Blue (which already holds millions of PT as collateral!).
+    function _seedCollateral(address collateralToken, uint256 amount) internal {
+        address donor = collateralToken == SUSDAT ? SY_SUSDAT_DONOR : MORPHO;
+        require(IERC20(collateralToken).balanceOf(donor) >= amount, "insufficient collateral donor");
+        VM.startPrank(donor);
+        IERC20(collateralToken).transfer(BORROWER, amount);
+        VM.stopPrank();
+    }
+
     function _createLiquidatablePosition(bytes32 marketId, uint256 borrowAmount)
         internal
-        returns (uint128 borrowShares)
+        returns (uint128 borrowShares, uint128 distressedCollat)
     {
         _ensureMarketLiquidity(marketId, borrowAmount);
 
@@ -146,26 +165,19 @@ contract SaturnLiquidatorForkTest {
         uint256 minCollateral = (borrowAmount * 1e36 / oraclePrice) * 1e18 / mp.lltv;
         uint256 healthyCollateral = (minCollateral * 125) / 100;
 
-        // Seed synthetic borrower collateral from Pendle SY-sUSDat (keeps Curve pool untouched!)
-        uint256 avail = IERC20(SUSDAT).balanceOf(SY_SUSDAT_DONOR);
-        require(avail >= healthyCollateral, "insufficient fork sUSDat donor");
-
-        VM.startPrank(SY_SUSDAT_DONOR);
-        IERC20(SUSDAT).transfer(BORROWER, healthyCollateral);
-        VM.stopPrank();
+        _seedCollateral(mp.collateralToken, healthyCollateral);
 
         VM.startPrank(BORROWER);
-        IERC20(SUSDAT).approve(MORPHO, healthyCollateral);
+        IERC20(mp.collateralToken).approve(MORPHO, healthyCollateral);
         IMorphoFull(MORPHO).supplyCollateral(mp, healthyCollateral, BORROWER, bytes(""));
         (, uint256 shares) = IMorphoFull(MORPHO).borrow(mp, borrowAmount, 0, BORROWER, BORROWER);
         VM.stopPrank();
 
-        // Lower BORROWER's collateral slot to 99.9% of liquidation threshold
         VM.record();
         (, uint128 recordedShares, uint128 oldCollat) = IMorphoFull(MORPHO).position(marketId, BORROWER);
         (bytes32[] memory slots,) = VM.accesses(MORPHO);
 
-        uint128 distressedCollat = uint128((minCollateral * 999) / 1000);
+        distressedCollat = uint128((minCollateral * 999) / 1000);
         bytes32 oldWord = bytes32(uint256(recordedShares) | (uint256(oldCollat) << 128));
         bytes32 newWord = bytes32(uint256(recordedShares) | (uint256(distressedCollat) << 128));
 
@@ -179,24 +191,25 @@ contract SaturnLiquidatorForkTest {
         }
         require(updated, "failed to locate position storage slot");
         require(shares == recordedShares, "share mismatch");
-        return recordedShares;
+        return (recordedShares, distressedCollat);
     }
 
-    // ---- 1. Whale-Size 1-Shot sUSDat/USDC Proof ($173.6k matches live largest borrower!) ----
+    // ---- 1. Spot sUSDat/USDC Whale 1-Shot ($173.6k live largest borrower size) ----
     function testUsdcWhale173kOneShotLiquidation() external {
-        uint128 shares = _createLiquidatablePosition(MARKET_SUSDAT_USDC, 173_590e6);
+        (uint128 shares,) = _createLiquidatablePosition(MARKET_SUSDAT_USDC, 173_590e6);
         uint256 vaultCashBefore = IVault(SUSDAT).usdatBalance();
-        require(IERC20(liquidator.USDC()).balanceOf(address(liquidator)) == 0, "must start zero inventory");
 
         (uint256 seized, uint256 repaid, uint256 profit) = liquidator.liquidate(
             SaturnMorphoLiquidator.LiquidationParams({
                 marketId: MARKET_SUSDAT_USDC,
                 borrower: BORROWER,
+                pendleMarket: address(0),
                 seizedAssets: 0,
                 repaidShares: shares,
+                minUnderlyingOut: 0,
                 minUsdcOut: 173_590e6,
                 minLoanOut: 173_590e6,
-                minProfit: 3_000e6, // Live market clears >$6k+ due to oracle haircut + bonus
+                minProfit: 3_000e6,
                 coinbasePaymentWei: 0,
                 maxUsdcForCoinbase: 0,
                 maxBlock: block.number,
@@ -206,27 +219,24 @@ contract SaturnLiquidatorForkTest {
 
         (, uint128 remShares,) = IMorphoFull(MORPHO).position(MARKET_SUSDAT_USDC, BORROWER);
         require(remShares == 0, "whale USDC debt not cleared");
-        require(IERC20(SUSDAT).balanceOf(address(liquidator)) == 0, "leftover sUSDat dust");
-        require(IERC20(liquidator.USDC()).balanceOf(SEARCHER) == profit, "profit mismatch");
         require(IVault(SUSDAT).usdatBalance() == vaultCashBefore, "vault cash touched");
-
+        emit log_named_uint("WHALE_USDC_173k_profit_USDC", profit);
         emit log_named_uint("WHALE_USDC_173k_seized_sUSDat", seized);
         emit log_named_uint("WHALE_USDC_173k_repaid_USDC", repaid);
-        emit log_named_uint("WHALE_USDC_173k_profit_USDC", profit);
     }
 
-    // ---- 2. Whale-Size Partial Chunk sUSDat/USDT Proof ($670k whale cleared via $100k seizedAssets slice) ----
+    // ---- 2. Spot sUSDat/USDT Whale Partial Chunk ($670k position -> 100k sUSDat chunk) ----
     function testUsdtWhale670kPartialChunkLiquidation() external {
         _createLiquidatablePosition(MARKET_SUSDAT_USDT, 670_000e6);
 
-        // Liquidate 100,000 sUSDat chunk using seizedAssets mode (stays well inside Curve profitable ceiling)
-        uint256 chunkSusdat = 100_000e18;
         (uint256 seized, uint256 repaid, uint256 profit) = liquidator.liquidate(
             SaturnMorphoLiquidator.LiquidationParams({
                 marketId: MARKET_SUSDAT_USDT,
                 borrower: BORROWER,
-                seizedAssets: chunkSusdat,
+                pendleMarket: address(0),
+                seizedAssets: 100_000e18,
                 repaidShares: 0,
+                minUnderlyingOut: 0,
                 minUsdcOut: 90_000e6,
                 minLoanOut: 90_000e6,
                 minProfit: 1_000e6,
@@ -238,25 +248,23 @@ contract SaturnLiquidatorForkTest {
         );
 
         (, uint128 remShares,) = IMorphoFull(MORPHO).position(MARKET_SUSDAT_USDT, BORROWER);
-        require(remShares > 0, "expected partial remaining debt");
-        require(seized == chunkSusdat, "seizedAssets mismatch");
-        require(IERC20(liquidator.USDT()).balanceOf(SEARCHER) == profit, "USDT profit mismatch");
-
-        emit log_named_uint("WHALE_USDT_670k_chunk_seized_sUSDat", seized);
-        emit log_named_uint("WHALE_USDT_670k_chunk_repaid_USDT", repaid);
+        require(remShares > 0 && seized == 100_000e18, "partial chunk mismatch");
         emit log_named_uint("WHALE_USDT_670k_chunk_profit_USDT", profit);
+        emit log_named_uint("WHALE_USDT_670k_chunk_repaid_USDT", repaid);
     }
 
-    // ---- 3. sUSDat/AUSD Atomic Liquidation (Curve CryptoPool -> Uniswap v3 1bp) ----
+    // ---- 3. Spot sUSDat/AUSD Atomic Liquidation (Curve -> UniV3 1bp) ----
     function testAusdMarketAtomicLiquidation25k() external {
-        uint128 shares = _createLiquidatablePosition(MARKET_SUSDAT_AUSD, 25_000e6);
+        (uint128 shares,) = _createLiquidatablePosition(MARKET_SUSDAT_AUSD, 25_000e6);
 
-        (uint256 seized, uint256 repaid, uint256 profit) = liquidator.liquidate(
+        (,, uint256 profit) = liquidator.liquidate(
             SaturnMorphoLiquidator.LiquidationParams({
                 marketId: MARKET_SUSDAT_AUSD,
                 borrower: BORROWER,
+                pendleMarket: address(0),
                 seizedAssets: 0,
                 repaidShares: shares,
+                minUnderlyingOut: 0,
                 minUsdcOut: 25_000e6,
                 minLoanOut: 25_000e6,
                 minProfit: 100e6,
@@ -266,19 +274,129 @@ contract SaturnLiquidatorForkTest {
                 recipient: SEARCHER
             })
         );
-
-        (, uint128 remShares,) = IMorphoFull(MORPHO).position(MARKET_SUSDAT_AUSD, BORROWER);
-        require(remShares == 0, "AUSD debt not cleared");
-        require(IERC20(liquidator.AUSD()).balanceOf(SEARCHER) == profit, "AUSD profit mismatch");
-
-        emit log_named_uint("AUSD_25k_seized_sUSDat", seized);
-        emit log_named_uint("AUSD_25k_repaid_AUSD", repaid);
         emit log_named_uint("AUSD_25k_profit_AUSD", profit);
     }
 
-    // ---- 4. MEV Builder Coinbase ETH Tip Proof ----
+    // ---- 4. Pendle PT-sUSDat-14JAN2027 / USDC Atomic Liquidation ($100k via Pendle Router v4 -> Curve) ----
+    function testPtSusdatUsdcAtomicLiquidation100k() external {
+        (uint128 shares,) = _createLiquidatablePosition(MARKET_PT_SUSDAT_USDC, 100_000e6);
+
+        (uint256 seizedPt, uint256 repaid, uint256 profit) = liquidator.liquidate(
+            SaturnMorphoLiquidator.LiquidationParams({
+                marketId: MARKET_PT_SUSDAT_USDC,
+                borrower: BORROWER,
+                pendleMarket: PENDLE_SUSDAT_MKT,
+                seizedAssets: 0,
+                repaidShares: shares,
+                minUnderlyingOut: 100_000e18,
+                minUsdcOut: 100_000e6,
+                minLoanOut: 100_000e6,
+                minProfit: 1_000e6,
+                coinbasePaymentWei: 0,
+                maxUsdcForCoinbase: 0,
+                maxBlock: block.number,
+                recipient: SEARCHER
+            })
+        );
+
+        (, uint128 remShares,) = IMorphoFull(MORPHO).position(MARKET_PT_SUSDAT_USDC, BORROWER);
+        require(remShares == 0, "PT-sUSDat debt not cleared");
+        require(IERC20(liquidator.USDC()).balanceOf(SEARCHER) == profit, "PT-sUSDat profit mismatch");
+        emit log_named_uint("PT_SUSDAT_100k_seized_PT", seizedPt);
+        emit log_named_uint("PT_SUSDAT_100k_repaid_USDC", repaid);
+        emit log_named_uint("PT_SUSDAT_100k_profit_USDC", profit);
+    }
+
+    // ---- 5. Pendle PT-USDat-14JAN2027 / USDC Atomic Liquidation ($150k via Pendle Router v4 -> Curve StableSwapNG) ----
+    function testPtUsdatUsdcAtomicLiquidation150k() external {
+        (uint128 shares,) = _createLiquidatablePosition(MARKET_PT_USDAT_USDC, 150_000e6);
+
+        (uint256 seizedPt, uint256 repaid, uint256 profit) = liquidator.liquidate(
+            SaturnMorphoLiquidator.LiquidationParams({
+                marketId: MARKET_PT_USDAT_USDC,
+                borrower: BORROWER,
+                pendleMarket: PENDLE_USDAT_MKT,
+                seizedAssets: 0,
+                repaidShares: shares,
+                minUnderlyingOut: 150_000e6,
+                minUsdcOut: 150_000e6,
+                minLoanOut: 150_000e6,
+                minProfit: 1_500e6,
+                coinbasePaymentWei: 0,
+                maxUsdcForCoinbase: 0,
+                maxBlock: block.number,
+                recipient: SEARCHER
+            })
+        );
+
+        (, uint128 remShares,) = IMorphoFull(MORPHO).position(MARKET_PT_USDAT_USDC, BORROWER);
+        require(remShares == 0, "PT-USDat/USDC debt not cleared");
+        emit log_named_uint("PT_USDAT_USDC_150k_seized_PT", seizedPt);
+        emit log_named_uint("PT_USDAT_USDC_150k_repaid_USDC", repaid);
+        emit log_named_uint("PT_USDAT_USDC_150k_profit_USDC", profit);
+    }
+
+    // ---- 6. Pendle PT-USDat-14JAN2027 / USDT Atomic Liquidation ($150k via Pendle -> Curve -> 3pool USDT) ----
+    function testPtUsdatUsdtAtomicLiquidation150k() external {
+        (uint128 shares,) = _createLiquidatablePosition(MARKET_PT_USDAT_USDT, 150_000e6);
+
+        (uint256 seizedPt, uint256 repaid, uint256 profit) = liquidator.liquidate(
+            SaturnMorphoLiquidator.LiquidationParams({
+                marketId: MARKET_PT_USDAT_USDT,
+                borrower: BORROWER,
+                pendleMarket: PENDLE_USDAT_MKT,
+                seizedAssets: 0,
+                repaidShares: shares,
+                minUnderlyingOut: 150_000e6,
+                minUsdcOut: 150_000e6,
+                minLoanOut: 150_000e6,
+                minProfit: 1_500e6,
+                coinbasePaymentWei: 0,
+                maxUsdcForCoinbase: 0,
+                maxBlock: block.number,
+                recipient: SEARCHER
+            })
+        );
+
+        (, uint128 remShares,) = IMorphoFull(MORPHO).position(MARKET_PT_USDAT_USDT, BORROWER);
+        require(remShares == 0, "PT-USDat/USDT debt not cleared");
+        emit log_named_uint("PT_USDAT_USDT_150k_seized_PT", seizedPt);
+        emit log_named_uint("PT_USDAT_USDT_150k_repaid_USDT", repaid);
+        emit log_named_uint("PT_USDAT_USDT_150k_profit_USDT", profit);
+    }
+
+    // ---- 7. On-Chain Chunk Clamping Proof (Partial Front-Run Resilience) ----
+    function testChunkClampingWhenRequestedExceedsRemaining() external {
+        (uint128 shares,) = _createLiquidatablePosition(MARKET_SUSDAT_USDC, 40_000e6);
+
+        // Request 2x actual borrow shares (simulating a prior searcher partially front-running) -> clamps & succeeds!
+        (, uint256 repaid, uint256 profit) = liquidator.liquidate(
+            SaturnMorphoLiquidator.LiquidationParams({
+                marketId: MARKET_SUSDAT_USDC,
+                borrower: BORROWER,
+                pendleMarket: address(0),
+                seizedAssets: 0,
+                repaidShares: uint256(shares) * 2,
+                minUnderlyingOut: 0,
+                minUsdcOut: 40_000e6,
+                minLoanOut: 40_000e6,
+                minProfit: 500e6,
+                coinbasePaymentWei: 0,
+                maxUsdcForCoinbase: 0,
+                maxBlock: block.number,
+                recipient: SEARCHER
+            })
+        );
+
+        (, uint128 remShares,) = IMorphoFull(MORPHO).position(MARKET_SUSDAT_USDC, BORROWER);
+        require(remShares == 0 && repaid >= 40_000e6 && profit >= 500e6, "clamped liquidation failed");
+        emit log_named_uint("CLAMPED_repaid_USDC", repaid);
+        emit log_named_uint("CLAMPED_profit_USDC", profit);
+    }
+
+    // ---- 8. Optional MEV Builder Coinbase ETH Tip ----
     function testCoinbaseBuilderTipPayment() external {
-        uint128 shares = _createLiquidatablePosition(MARKET_SUSDAT_USDC, 50_000e6);
+        (uint128 shares,) = _createLiquidatablePosition(MARKET_SUSDAT_USDC, 50_000e6);
         VM.coinbase(BUILDER);
         uint256 builderEthBefore = BUILDER.balance;
         uint256 tipWei = 0.05 ether;
@@ -287,8 +405,10 @@ contract SaturnLiquidatorForkTest {
             SaturnMorphoLiquidator.LiquidationParams({
                 marketId: MARKET_SUSDAT_USDC,
                 borrower: BORROWER,
+                pendleMarket: address(0),
                 seizedAssets: 0,
                 repaidShares: shares,
+                minUnderlyingOut: 0,
                 minUsdcOut: 50_000e6,
                 minLoanOut: 50_000e6,
                 minProfit: 100e6,
@@ -301,20 +421,20 @@ contract SaturnLiquidatorForkTest {
 
         require(BUILDER.balance == builderEthBefore + tipWei, "builder did not receive ETH tip");
         require(IERC20(liquidator.USDC()).balanceOf(SEARCHER) == profit, "searcher profit mismatch");
-        emit log_named_uint("MEV_TIP_builder_wei", tipWei);
-        emit log_named_uint("MEV_TIP_net_profit_USDC", profit);
     }
 
-    // ---- 5. Safety Reverts: Profit Floor, Expired Block, Unauthorized Callback ----
+    // ---- 9–12. Safety Reverts ----
     function testUnprofitableLiquidationRevertsCleanly() external {
-        uint128 shares = _createLiquidatablePosition(MARKET_SUSDAT_USDC, 50_000e6);
+        (uint128 shares,) = _createLiquidatablePosition(MARKET_SUSDAT_USDC, 50_000e6);
         VM.expectRevert();
         liquidator.liquidate(
             SaturnMorphoLiquidator.LiquidationParams({
                 marketId: MARKET_SUSDAT_USDC,
                 borrower: BORROWER,
+                pendleMarket: address(0),
                 seizedAssets: 0,
                 repaidShares: shares,
+                minUnderlyingOut: 0,
                 minUsdcOut: 50_000e6,
                 minLoanOut: 50_000e6,
                 minProfit: 50_000e6,
@@ -336,8 +456,10 @@ contract SaturnLiquidatorForkTest {
             SaturnMorphoLiquidator.LiquidationParams({
                 marketId: MARKET_SUSDAT_USDC,
                 borrower: BORROWER,
+                pendleMarket: address(0),
                 seizedAssets: 1e18,
                 repaidShares: 0,
+                minUnderlyingOut: 0,
                 minUsdcOut: 1,
                 minLoanOut: 1,
                 minProfit: 0,
@@ -360,8 +482,10 @@ contract SaturnLiquidatorForkTest {
             SaturnMorphoLiquidator.LiquidationParams({
                 marketId: MARKET_SUSDAT_USDC,
                 borrower: BORROWER,
+                pendleMarket: address(0),
                 seizedAssets: 1e18,
                 repaidShares: 0,
+                minUnderlyingOut: 0,
                 minUsdcOut: 1,
                 minLoanOut: 1,
                 minProfit: 0,

@@ -2,10 +2,10 @@
 
 Permissionless, open-source market-structure infrastructure for **Saturn (`USDat` / `sUSDat`)** on Ethereum mainnet:
 
-1. **Live Exit Liquidity, Oracle & Curator Proof Dashboard (`public/index.html` + `collector/collect.mjs`)** — Zero-dependency Node 24 telemetry reading authoritative on-chain `IMorpho.market()` state, per-market `IMorphoOracle.price()` seizure math, real `eth_call` Curve CryptoPool / StableSwapNG / 3pool quotes, live Pendle `PT-sUSDat` AMM quotes, Fluid Smart Lending Resolver (`fSL49`) Liquidity Layer reserves, and `STRConPriceOracle` tripwire headroom.
-2. **Permissionless Curve-Routed Multi-Market Morpho Liquidator (`contracts/src/SaturnMorphoLiquidator.sol`)** — Zero-inventory Morpho Blue `onMorphoLiquidate` callback liquidator for Ethereum `sUSDat` collateral markets (`USDC`, `USDT` via Curve 3pool, `AUSD` via Uniswap v3 1bp) with full or partial chunk sizing (`seizedAssets` or `repaidShares`), optional `block.coinbase` MEV builder ETH tips (for Flashbots / MEV-Share bundles), non-standard ERC-20 (`USDT`) approval safety, `maxBlock` deadlines, and strict `minProfit` enforcement.
-3. **Live Mainnet Fork Proof Suite (`contracts/test/SaturnLiquidatorFork.t.sol`)** — Reproducible Foundry fork proofs covering whale-size 1-shot `sUSDat/USDC` liquidation (`$173.6k`), whale-size partial-chunk `sUSDat/USDT` liquidation (`$670k` position, `seizedAssets` mode), `sUSDat/AUSD` liquidation, MEV `block.coinbase` ETH builder tips, and safety reverts.
-4. **Read-Only Liquidation Monitor (`bot/monitor.mjs`)** — Zero-key polling scanner tracking Morpho borrower health factors and per-market direct-Curve liquidation margins.
+1. **Scheduled Exit Liquidity, Oracle & Curator Proof Dashboard (`public/index.html` + `collector/collect.mjs`)** — Zero-dependency Node 24 telemetry reading authoritative on-chain `IMorpho.market()` state, Morpho REST AdaptiveCurveIRM parameters, per-market `IMorphoOracle.price()` seizure math, real `eth_call` Curve CryptoPool / StableSwapNG / 3pool / Uniswap v3 QuoterV2 quotes, live Pendle `PT-sUSDat` and `PT-USDat` AMM quotes, on-chain net-of-queue vault cash (`StakedUSDat` − `WithdrawalQueueERC721` pending shares), Fluid Smart Lending Resolver (`fSL49`) Liquidity Layer reserves, and `STRConPriceOracle` tripwire headroom.
+2. **Permissionless Multi-Collateral Morpho Liquidator (`contracts/src/SaturnMorphoLiquidator.sol`)** — Zero-inventory Morpho Blue `onMorphoLiquidate` callback liquidator covering **all Ethereum Saturn Morpho collateral types** (spot `sUSDat`, any Pendle `PT-sUSDat` maturity via Pendle Router v4, and any Pendle `PT-USDat` maturity via Pendle Router v4) across `USDC`, `USDT` (Curve 3pool), and `AUSD` (Uniswap v3 1bp) loan markets. Features on-chain chunk clamping for partial front-run resilience, gas-optimized approvals (zero-reset only on `USDT`), `maxBlock` deadlines, strict `minProfit`, and optional `block.coinbase` MEV builder tips (`0` = zero overhead).
+3. **Live Mainnet Fork Proof Suite (`contracts/test/SaturnLiquidatorFork.t.sol`)** — 12 reproducible Foundry mainnet fork proofs covering whale-size 1-shot `sUSDat/USDC` (`$173.6k`), partial-chunk `sUSDat/USDT` (`$670k` whale), `sUSDat/AUSD` (`$25k`), `PT-sUSDat-14JAN2027/USDC` (`$100k`), `PT-USDat-14JAN2027/USDC` (`$150k`), `PT-USDat-14JAN2027/USDT` (`$150k`), on-chain partial front-run chunk clamping, optional MEV builder tips, and 4 safety reverts.
+4. **Read-Only Liquidation Monitor (`bot/monitor.mjs`)** — Zero-key polling scanner tracking Morpho borrower health factors and per-market direct-Curve / Pendle liquidation margins.
 
 ## Quickstart
 
@@ -20,16 +20,16 @@ npm run serve
 # 3. Run the read-only Morpho liquidation monitor
 npm run monitor
 
-# 4. Run live Ethereum mainnet fork liquidation proofs (requires Foundry)
-npm run test:fork
+# 4. Run all 12 live Ethereum mainnet fork liquidation proofs (requires Foundry)
+forge test --fork-url https://ethereum-rpc.publicnode.com --threads 2 -vv
 ```
 
 ## Notes on On-Chain Metrics
 
-* **Gross Vault USDat (Shared):** Displays `sUSDat.usdatBalance()`, which is gross shared vault cash and does not subtract pending or processed withdrawal queue claims.
-* **Per-Market Seizure Math:** Each Morpho market's liquidation clearance uses that market's own live `IMorphoOracle.price()` and LLTV liquidation incentive factor (`LIF`), surfacing any oracle-vs-NAV haircut explicitly.
+* **Net Unencumbered Vault USDat:** Verified directly on-chain as `StakedUSDat.usdatBalance()` minus estimated `USDat` needed for pending unprocessed `sUSDat` shares escrowed in `WithdrawalQueueERC721`. Per `StakedUSDat.redeemQueuedShares()`, processed unclaimed `USDat` is already deducted from `usdatBalance()` and segregated inside `WithdrawalQueueERC721` (displayed separately).
+* **Per-Market Seizure Math:** Each Morpho market's liquidation ceiling uses that market's own live `IMorphoOracle.price()` and LLTV liquidation incentive factor (`LIF`), surfacing any oracle-vs-NAV haircut explicitly. Single-tx ceilings above Curve's available USDC reserves require arbitrageur / primary `USDat` (or backstop) replenishment between liquidations.
 * **Fluid DEX 49:** Queried via Fluid’s Smart Lending Resolver (`getSmartLendingEntireData(fSL49)`) rather than `ERC20.balanceOf(DEX_49)`, since Fluid holds underlying reserves in its central Liquidity Layer.
 
 ## Disclaimer
 
-This repository provides read-only on-chain telemetry and open-source smart contract/simulation tooling. Executable quotes reflect a single sampled Ethereum block and are not guaranteed execution commitments. Do not deploy contracts to mainnet with production searchers or funds without independent security review.
+This repository provides read-only on-chain telemetry and open-source smart contract/simulation tooling. Executable quotes reflect a single sampled Ethereum block and are not guaranteed execution commitments. `SaturnMorphoLiquidator.sol` is an undeployed, unaudited reference implementation — do not deploy to mainnet with production funds without independent security review.

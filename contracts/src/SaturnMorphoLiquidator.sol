@@ -22,8 +22,6 @@ interface IMorpho {
 
     function idToMarketParams(bytes32 id) external view returns (MarketParams memory);
 
-    function accrueInterest(MarketParams memory marketParams) external;
-
     function liquidate(
         MarketParams memory marketParams,
         address borrower,
@@ -38,11 +36,86 @@ interface IMorpho {
         returns (uint256 supplyShares, uint128 borrowShares, uint128 collateral);
 }
 
+interface IPendleMarket {
+    function readTokens() external view returns (address sy, address pt, address yt);
+}
+
+interface IPendleSY {
+    function yieldToken() external view returns (address);
+}
+
+interface IPendleRouterV4 {
+    enum SwapType {
+        NONE,
+        KYBERSWAP,
+        ONE_INCH,
+        ETH_WETH
+    }
+
+    struct SwapData {
+        SwapType swapType;
+        address extRouter;
+        bytes extCalldata;
+        bool needScale;
+    }
+
+    struct TokenOutput {
+        address tokenOut;
+        uint256 minTokenOut;
+        address tokenRedeemSy;
+        address pendleSwap;
+        SwapData swapData;
+    }
+
+    struct Order {
+        uint256 salt;
+        uint256 expiry;
+        uint256 nonce;
+        uint8 orderType;
+        address token;
+        address YT;
+        address maker;
+        address receiver;
+        uint256 makingAmount;
+        uint256 lnImpliedRate;
+        uint256 failSafeRate;
+        bytes permit;
+    }
+
+    struct FillOrderParams {
+        Order order;
+        bytes signature;
+        uint256 makingAmount;
+    }
+
+    struct LimitOrderData {
+        address limitRouter;
+        uint256 epsSkipMarket;
+        FillOrderParams[] normalFills;
+        FillOrderParams[] flashFills;
+        bytes optData;
+    }
+
+    function swapExactPtForToken(
+        address receiver,
+        address market,
+        uint256 exactPtIn,
+        TokenOutput calldata output,
+        LimitOrderData calldata limit
+    ) external returns (uint256 netTokenOut, uint256 netSyFee, uint256 netSyInterm);
+}
+
 interface ICurveCryptoPool {
     function exchange(uint256 i, uint256 j, uint256 dx, uint256 minDy)
         external
         returns (uint256);
     function get_dy(uint256 i, uint256 j, uint256 dx) external view returns (uint256);
+}
+
+interface ICurveStablePool {
+    function exchange(int128 i, int128 j, uint256 dx, uint256 minDy)
+        external
+        returns (uint256);
 }
 
 interface ICurve3Pool {
@@ -84,19 +157,22 @@ interface IUniswapSwapRouter02 {
 library SafeERC20 {
     error TokenCallFailed(address token, bytes4 selector);
 
-    function safeResetApprove(address token, address spender, uint256 amount) internal {
-        // Reset to 0 first for non-standard tokens such as USDT.
-        (bool ok0, bytes memory res0) =
-            token.call(abi.encodeCall(IERC20.approve, (spender, 0)));
-        if (!ok0 || (res0.length != 0 && !abi.decode(res0, (bool)))) {
-            revert TokenCallFailed(token, IERC20.approve.selector);
-        }
-        if (amount != 0) {
-            (bool ok1, bytes memory res1) =
-                token.call(abi.encodeCall(IERC20.approve, (spender, amount)));
-            if (!ok1 || (res1.length != 0 && !abi.decode(res1, (bool)))) {
+    address private constant USDT = 0xdAC17F958D2ee523a2206206994597C13D831ec7;
+
+    /// @dev Gas-optimized approve: resets allowance to 0 first ONLY for non-standard USDT.
+    function safeApprove(address token, address spender, uint256 amount) internal {
+        if (token == USDT) {
+            (bool ok0, bytes memory res0) =
+                token.call(abi.encodeCall(IERC20.approve, (spender, 0)));
+            if (!ok0 || (res0.length != 0 && !abi.decode(res0, (bool)))) {
                 revert TokenCallFailed(token, IERC20.approve.selector);
             }
+            if (amount == 0) return;
+        }
+        (bool ok1, bytes memory res1) =
+            token.call(abi.encodeCall(IERC20.approve, (spender, amount)));
+        if (!ok1 || (res1.length != 0 && !abi.decode(res1, (bool)))) {
+            revert TokenCallFailed(token, IERC20.approve.selector);
         }
     }
 
@@ -110,12 +186,16 @@ library SafeERC20 {
 }
 
 /// @title SaturnMorphoLiquidator
-/// @notice Permissionless, zero-inventory Curve-routed multi-market Morpho Blue liquidator for
-///         Saturn sUSDat collateral markets (USDC, USDT, AUSD).
-/// @dev Uses Morpho's native `onMorphoLiquidate` callback (zero flash-loan fee) to seize sUSDat,
-///      swap sUSDat -> USDC via Curve CryptoPool, optionally pay a `block.coinbase` MEV builder tip
-///      (via Uniswap v3 USDC -> WETH + unwrap), optionally hop USDC -> USDT (Curve 3pool) or
-///      USDC -> AUSD (Uniswap v3 1bp), repay Morpho atomically, and transfer net profit to `recipient`.
+/// @notice Permissionless, zero-inventory Morpho Blue liquidator covering ALL Ethereum Saturn
+///         collateral types: spot sUSDat, Pendle PT-sUSDat (any maturity), and Pendle PT-USDat
+///         (any maturity) across USDC, USDT, and AUSD loan markets.
+/// @dev Uses Morpho's native `onMorphoLiquidate` callback (zero flash-loan fee):
+///      - Spot sUSDat  -> Curve sUSDat/USDC CryptoPool
+///      - PT-sUSDat    -> Pendle Router v4 (PT -> sUSDat) -> Curve sUSDat/USDC CryptoPool
+///      - PT-USDat     -> Pendle Router v4 (PT -> USDat)  -> Curve USDat/USDC StableSwapNG
+///      - Loan token hop: USDC -> USDT (Curve 3pool) or USDC -> AUSD (Uniswap v3 1bp)
+///      Includes on-chain chunk clamping (partial front-run resilience) and optional `block.coinbase`
+///      MEV builder tips (set `coinbasePaymentWei = 0` for zero overhead when tipping externally).
 contract SaturnMorphoLiquidator {
     using SafeERC20 for address;
 
@@ -126,7 +206,9 @@ contract SaturnMorphoLiquidator {
     error BlockExpired(uint256 currentBlock, uint256 maxBlock);
     error CoinbasePaymentFailed();
     error InvalidAmountSpec();
+    error InvalidPendleMarket(address pendleMarket);
     error InvalidRecipient();
+    error NothingToLiquidate();
     error UnsupportedCollateral(address collateralToken);
     error UnsupportedLoanToken(address loanToken);
     error InsufficientSwapOutput(uint256 actual, uint256 minOut);
@@ -138,8 +220,9 @@ contract SaturnMorphoLiquidator {
         bytes32 indexed marketId,
         address indexed borrower,
         address indexed recipient,
+        address collateralToken,
         address loanToken,
-        uint256 seizedSusdat,
+        uint256 seizedCollateral,
         uint256 repaidLoanAssets,
         uint256 coinbasePaymentWei,
         uint256 profitLoanAssets
@@ -149,12 +232,15 @@ contract SaturnMorphoLiquidator {
 
     address public constant MORPHO = 0xBBBBBbbBBb9cC5e90e3b3Af64bdAF62C37EEFFCb;
     address public constant SUSDAT = 0xD166337499E176bbC38a1FBd113Ab144e5bd2Df7;
+    address public constant USDAT = 0x23238f20b894f29041f48D88eE91131C395Aaa71;
     address public constant USDC = 0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48;
     address public constant USDT = 0xdAC17F958D2ee523a2206206994597C13D831ec7;
     address public constant AUSD = 0x00000000eFE302BEAA2b3e6e1b18d08D69a9012a;
     address public constant WETH = 0xC02aaA39b223FE8D0A0e5C4F27eAD9083C756Cc2;
 
+    address public constant PENDLE_ROUTER_V4 = 0x888888888889758F76e7103c6CbF23ABbF58F946;
     address public constant CURVE_SUSDAT_USDC = 0x04710a7B238386Da58EfAd8b65E150e5E17AA522;
+    address public constant CURVE_USDAT_USDC = 0xF4d0CF32908b2C7f1021339c43Df0F77f06896d7;
     address public constant CURVE_3POOL = 0xbEbc44782C7dB0a1A60Cb6fe97d0b483032FF1C7;
     address public constant UNISWAP_ROUTER = 0x68b3465833fb72A70ecDF485E0e4C7bD8665Fc45;
 
@@ -168,19 +254,25 @@ contract SaturnMorphoLiquidator {
     struct LiquidationParams {
         bytes32 marketId;
         address borrower;
-        uint256 seizedAssets;        // Set exactly one of seizedAssets or repaidShares
+        address pendleMarket;        // address(0) for spot sUSDat; Pendle market address for PT-sUSDat / PT-USDat
+        uint256 seizedAssets;        // Set exactly one of seizedAssets or repaidShares (clamped on-chain!)
         uint256 repaidShares;
-        uint256 minUsdcOut;          // Slippage guard on Curve sUSDat -> USDC
-        uint256 minLoanOut;          // Slippage guard on final loan token output (after coinbase tip)
-        uint256 minProfit;           // Minimum net profit in loan token
-        uint256 coinbasePaymentWei;  // Optional MEV builder ETH tip paid to block.coinbase (0 = none)
-        uint256 maxUsdcForCoinbase;  // Max USDC spent to acquire coinbasePaymentWei
+        uint256 minUnderlyingOut;    // Min sUSDat/USDat from Pendle Router (0 for spot sUSDat)
+        uint256 minUsdcOut;          // Min USDC from Curve CryptoPool / StableSwapNG
+        uint256 minLoanOut;          // Min final loanToken (after optional coinbase tip)
+        uint256 minProfit;           // Min net profit in loanToken
+        uint256 coinbasePaymentWei;  // Optional MEV builder ETH tip (0 = zero extra gas)
+        uint256 maxUsdcForCoinbase;  // Max USDC spent for coinbasePaymentWei
         uint256 maxBlock;            // Block deadline (0 = no deadline)
         address recipient;           // Profit receiver
     }
 
     struct CallbackPayload {
+        address collateralToken;
+        address underlyingToken;     // SUSDAT or USDAT
+        address pendleMarket;        // address(0) if spot sUSDat
         address loanToken;
+        uint256 minUnderlyingOut;
         uint256 minUsdcOut;
         uint256 minLoanOut;
         uint256 minProfit;
@@ -191,10 +283,10 @@ contract SaturnMorphoLiquidator {
 
     receive() external payable {}
 
-    /// @notice Execute a zero-inventory atomic liquidation on any supported Saturn sUSDat Morpho market.
+    /// @notice Execute a zero-inventory atomic liquidation on any supported Ethereum Saturn Morpho market.
     function liquidate(LiquidationParams calldata params)
         external
-        returns (uint256 seizedSusdat, uint256 repaidAssets, uint256 profit)
+        returns (uint256 seizedCollateral, uint256 repaidAssets, uint256 profit)
     {
         if (expectedCallbackHash != bytes32(0)) revert ActiveExecution();
         if (params.recipient == address(0) || params.recipient == address(this)) {
@@ -208,14 +300,42 @@ contract SaturnMorphoLiquidator {
         }
 
         IMorpho.MarketParams memory mp = IMorpho(MORPHO).idToMarketParams(params.marketId);
-        if (mp.collateralToken != SUSDAT) revert UnsupportedCollateral(mp.collateralToken);
         if (mp.loanToken != USDC && mp.loanToken != USDT && mp.loanToken != AUSD) {
             revert UnsupportedLoanToken(mp.loanToken);
         }
 
+        // Resolve collateral type (spot sUSDat vs verified Pendle PT-sUSDat / PT-USDat market)
+        address underlyingToken;
+        if (mp.collateralToken == SUSDAT) {
+            if (params.pendleMarket != address(0)) revert InvalidPendleMarket(params.pendleMarket);
+            underlyingToken = SUSDAT;
+        } else {
+            if (params.pendleMarket == address(0)) revert UnsupportedCollateral(mp.collateralToken);
+            (address sy, address pt,) = IPendleMarket(params.pendleMarket).readTokens();
+            if (pt != mp.collateralToken) revert InvalidPendleMarket(params.pendleMarket);
+            underlyingToken = IPendleSY(sy).yieldToken();
+            if (underlyingToken != SUSDAT && underlyingToken != USDAT) {
+                revert UnsupportedCollateral(mp.collateralToken);
+            }
+        }
+
+        // On-chain chunk clamping: prevents reverts when a partial front-run trims borrower balance
+        (, uint128 liveBorrowShares, uint128 liveCollateral) =
+            IMorpho(MORPHO).position(params.marketId, params.borrower);
+        if (liveBorrowShares == 0 || liveCollateral == 0) revert NothingToLiquidate();
+
+        uint256 clampedSeized =
+            params.seizedAssets > liveCollateral ? liveCollateral : params.seizedAssets;
+        uint256 clampedRepaid =
+            params.repaidShares > liveBorrowShares ? liveBorrowShares : params.repaidShares;
+
         uint256 startingLoanBal = IERC20(mp.loanToken).balanceOf(address(this));
         CallbackPayload memory payload = CallbackPayload({
+            collateralToken: mp.collateralToken,
+            underlyingToken: underlyingToken,
+            pendleMarket: params.pendleMarket,
             loanToken: mp.loanToken,
+            minUnderlyingOut: params.minUnderlyingOut,
             minUsdcOut: params.minUsdcOut,
             minLoanOut: params.minLoanOut,
             minProfit: params.minProfit,
@@ -226,11 +346,11 @@ contract SaturnMorphoLiquidator {
         bytes memory encoded = abi.encode(payload);
         expectedCallbackHash = keccak256(encoded);
 
-        (seizedSusdat, repaidAssets) = IMorpho(MORPHO).liquidate(
+        (seizedCollateral, repaidAssets) = IMorpho(MORPHO).liquidate(
             mp,
             params.borrower,
-            params.seizedAssets,
-            params.repaidShares,
+            clampedSeized,
+            clampedRepaid,
             encoded
         );
 
@@ -248,15 +368,16 @@ contract SaturnMorphoLiquidator {
             params.marketId,
             params.borrower,
             params.recipient,
+            mp.collateralToken,
             mp.loanToken,
-            seizedSusdat,
+            seizedCollateral,
             repaidAssets,
             params.coinbasePaymentWei,
             profit
         );
     }
 
-    /// @notice Morpho Blue liquidation callback. Swaps seized sUSDat into loan token and approves repayment.
+    /// @notice Morpho Blue liquidation callback. Converts seized sUSDat / PT-sUSDat / PT-USDat into loanToken.
     function onMorphoLiquidate(uint256 repaidAssets, bytes calldata data) external {
         if (msg.sender != MORPHO || expectedCallbackHash == bytes32(0) || keccak256(data) != expectedCallbackHash) {
             revert BadCallback();
@@ -264,20 +385,58 @@ contract SaturnMorphoLiquidator {
 
         CallbackPayload memory payload = abi.decode(data, (CallbackPayload));
 
-        // 1. Swap seized sUSDat -> USDC on Curve CryptoPool (coin 1 = sUSDat, coin 0 = USDC)
-        uint256 seized = IERC20(SUSDAT).balanceOf(address(this));
-        SUSDAT.safeResetApprove(CURVE_SUSDAT_USDC, seized);
+        // 1. If Pendle PT collateral, unwind PT -> underlying (sUSDat or USDat) via Pendle Router v4
+        uint256 underlyingAmount;
+        if (payload.pendleMarket != address(0)) {
+            uint256 seizedPt = IERC20(payload.collateralToken).balanceOf(address(this));
+            payload.collateralToken.safeApprove(PENDLE_ROUTER_V4, seizedPt);
+
+            IPendleRouterV4.TokenOutput memory output = IPendleRouterV4.TokenOutput({
+                tokenOut: payload.underlyingToken,
+                minTokenOut: payload.minUnderlyingOut,
+                tokenRedeemSy: payload.underlyingToken,
+                pendleSwap: address(0),
+                swapData: IPendleRouterV4.SwapData({
+                    swapType: IPendleRouterV4.SwapType.NONE,
+                    extRouter: address(0),
+                    extCalldata: bytes(""),
+                    needScale: false
+                })
+            });
+
+            IPendleRouterV4.LimitOrderData memory emptyLimit;
+            (underlyingAmount,,) = IPendleRouterV4(PENDLE_ROUTER_V4).swapExactPtForToken(
+                address(this),
+                payload.pendleMarket,
+                seizedPt,
+                output,
+                emptyLimit
+            );
+            if (underlyingAmount < payload.minUnderlyingOut) {
+                revert InsufficientSwapOutput(underlyingAmount, payload.minUnderlyingOut);
+            }
+        } else {
+            underlyingAmount = IERC20(SUSDAT).balanceOf(address(this));
+        }
+
+        // 2. Swap underlying (sUSDat or USDat) -> USDC on Curve
         uint256 usdcBefore = IERC20(USDC).balanceOf(address(this));
-        ICurveCryptoPool(CURVE_SUSDAT_USDC).exchange(1, 0, seized, payload.minUsdcOut);
+        if (payload.underlyingToken == SUSDAT) {
+            SUSDAT.safeApprove(CURVE_SUSDAT_USDC, underlyingAmount);
+            ICurveCryptoPool(CURVE_SUSDAT_USDC).exchange(1, 0, underlyingAmount, payload.minUsdcOut);
+        } else {
+            USDAT.safeApprove(CURVE_USDAT_USDC, underlyingAmount);
+            ICurveStablePool(CURVE_USDAT_USDC).exchange(1, 0, underlyingAmount, payload.minUsdcOut);
+        }
         uint256 usdcOut = IERC20(USDC).balanceOf(address(this)) - usdcBefore;
         if (usdcOut < payload.minUsdcOut) {
             revert InsufficientSwapOutput(usdcOut, payload.minUsdcOut);
         }
 
-        // 2. Optional MEV builder ETH tip to block.coinbase (for Flashbots / MEV-Share bundles)
+        // 3. Optional MEV builder ETH tip (zero gas overhead when coinbasePaymentWei == 0)
         uint256 usdcRemaining = usdcOut;
         if (payload.coinbasePaymentWei != 0) {
-            USDC.safeResetApprove(UNISWAP_ROUTER, payload.maxUsdcForCoinbase);
+            USDC.safeApprove(UNISWAP_ROUTER, payload.maxUsdcForCoinbase);
             uint256 usdcSpent = IUniswapSwapRouter02(UNISWAP_ROUTER).exactOutputSingle(
                 IUniswapSwapRouter02.ExactOutputSingleParams({
                     tokenIn: USDC,
@@ -289,23 +448,22 @@ contract SaturnMorphoLiquidator {
                     sqrtPriceLimitX96: 0
                 })
             );
-            USDC.safeResetApprove(UNISWAP_ROUTER, 0);
+            USDC.safeApprove(UNISWAP_ROUTER, 0);
             usdcRemaining -= usdcSpent;
             IWETH(WETH).withdraw(payload.coinbasePaymentWei);
             (bool paid,) = block.coinbase.call{value: payload.coinbasePaymentWei}("");
             if (!paid) revert CoinbasePaymentFailed();
         }
 
-        // 3. Convert remaining USDC -> loanToken when market debt is USDT or AUSD
+        // 4. Convert remaining USDC -> loanToken when market debt is USDT or AUSD
         uint256 loanReceived = usdcRemaining;
         if (payload.loanToken == USDT) {
             uint256 usdtBefore = IERC20(USDT).balanceOf(address(this));
-            USDC.safeResetApprove(CURVE_3POOL, usdcRemaining);
-            // 3pool indices: 0 = DAI, 1 = USDC, 2 = USDT
+            USDC.safeApprove(CURVE_3POOL, usdcRemaining);
             ICurve3Pool(CURVE_3POOL).exchange(1, 2, usdcRemaining, payload.minLoanOut);
             loanReceived = IERC20(USDT).balanceOf(address(this)) - usdtBefore;
         } else if (payload.loanToken == AUSD) {
-            USDC.safeResetApprove(UNISWAP_ROUTER, usdcRemaining);
+            USDC.safeApprove(UNISWAP_ROUTER, usdcRemaining);
             loanReceived = IUniswapSwapRouter02(UNISWAP_ROUTER).exactInputSingle(
                 IUniswapSwapRouter02.ExactInputSingleParams({
                     tokenIn: USDC,
@@ -332,11 +490,11 @@ contract SaturnMorphoLiquidator {
             revert InsufficientProfit(net, payload.minProfit);
         }
 
-        // 4. Approve Morpho to pull exact repayment amount
-        payload.loanToken.safeResetApprove(MORPHO, repaidAssets);
+        // 5. Approve Morpho to pull exact repayment amount
+        payload.loanToken.safeApprove(MORPHO, repaidAssets);
     }
 
-    /// @notice Read-only Curve quote helper for off-chain bots and curator checks.
+    /// @notice Read-only Curve quote helper for spot sUSDat -> USDC.
     function quoteSusdatToUsdc(uint256 susdatAmount) external view returns (uint256) {
         return ICurveCryptoPool(CURVE_SUSDAT_USDC).get_dy(1, 0, susdatAmount);
     }

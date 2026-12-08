@@ -264,10 +264,10 @@
     <div class="section card">
       <div class="section-head">
         <div>
-          <h2>1. Morpho Curator Market &amp; Liquidation Proof Matrix (100% of Active Borrow Covered)</h2>
+          <h2>1. Morpho Curator Market &amp; Exit Depth Matrix (All 5 Primary Markets Quoted)</h2>
           <div class="hint">Authoritative on-chain <code>IMorpho.market()</code> + per-market <code>oracle.price()</code> seizure math against live Curve &amp; Pendle AMM quotes</div>
         </div>
-        <a class="badge neutral" href="https://github.com/CruzMolina/saturn-liquidity-proof/blob/main/contracts/src/SaturnMorphoLiquidator.sol" target="_blank" rel="noopener noreferrer">Reference v0 Liquidator (Spot sUSDat · Fork-Tested, Undeployed) ↗</a>
+        <a class="badge neutral" href="https://github.com/CruzMolina/saturn-liquidity-proof/blob/main/contracts/src/SaturnMorphoLiquidator.sol" target="_blank" rel="noopener noreferrer">Reference v2 Liquidator (Spot sUSDat + PT-sUSDat + PT-USDat · 12/12 Fork-Tested) ↗</a>
       </div>
       <div class="table-wrap">
         <table>
@@ -281,7 +281,7 @@
               <th class="num">Borrowers / Min HF</th>
               <th class="num">Largest Borrower</th>
               <th class="num">Max Profitable 1-Tx</th>
-              <th class="num">Chunked Clearance</th>
+              <th class="num">1-Tx Coverage vs Pool</th>
               <th>Status</th>
             </tr>
           </thead>
@@ -416,8 +416,8 @@
     <div class="section card">
       <div class="section-head">
         <div>
-          <h2>5. Realistic Looping &amp; Carry Simulator (Enforces Idle Caps, IRM Kink, Oracle Haircut &amp; Live AMM Slippage)</h2>
-          <div class="hint">Models post-trade AdaptiveCurveIRM borrow rate spikes, live executable Curve/Pendle exit impact, and PT maturity constraints</div>
+          <h2>5. Realistic Looping &amp; Carry Simulator (Enforces Idle Caps, IRM Kink, Oracle Haircut &amp; Live Curve Slippage)</h2>
+          <div class="hint">Models post-trade AdaptiveCurveIRM borrow rate spikes, live executable Curve exit impact (excludes Pendle AMM leg on PT), and PT maturity constraints</div>
         </div>
       </div>
 
@@ -470,7 +470,7 @@
         <div class="sim-card">
           <div class="k">Slippage Breakeven</div>
           <div class="v" id="sim-breakeven">—</div>
-          <div class="s" id="sim-fee-note">Live Curve/Pendle unwind</div>
+          <div class="s" id="sim-fee-note">Live Curve exit curve</div>
         </div>
       </div>
     </div>
@@ -614,10 +614,14 @@
       document.getElementById("kpi-borrow-sub").textContent =
         `sUSDat ${fmtUsd(summary.susdatMorphoBorrowUsd)} · PT ${fmtUsd(summary.ptSusdatMorphoBorrowUsd + summary.ptUsdatMorphoBorrowUsd)}`;
 
+      const ptSusKpi = morphoMarkets.find((m) => m.collateralKind === "PT-sUSDat");
+      const preKinkUsd = ptSusKpi
+        ? Math.max(0, ptSusKpi.supplyUsd * 0.9 - ptSusKpi.borrowUsd)
+        : null;
       document.getElementById("kpi-spread").textContent =
         summary.organicCarrySpreadBps !== null ? `+${summary.organicCarrySpreadBps} bps` : "—";
       document.getElementById("kpi-spread-sub").textContent =
-        `Pendle ${summary.pendleSusdatImpliedApyPct ?? "—"}% vs Morpho USDC`;
+        `Pendle ${summary.pendleSusdatImpliedApyPct ?? "—"}% · ${preKinkUsd !== null ? fmtUsd(preKinkUsd) + " pre-kink" : "Morpho USDC"}`;
 
       // Morpho Primary Matrix (demote low-TVL dust markets into drawer)
       const primaryMarkets = morphoMarkets.filter((m) => m.primary !== false && m.borrowUsd >= 5000);
@@ -640,10 +644,13 @@
             } else if (lc.status === "ORACLE_FROZEN") {
               statusBadge = `<span class="badge red">ORACLE FROZEN</span>`;
             } else {
-              statusBadge = `<span class="badge amber">CHUNKED / BACKSTOP</span>`;
-              const pctStr = lc.clearablePctOfLargest !== undefined ? `${lc.clearablePctOfLargest}% / tx` : "";
-              const chunkStr = lc.estimatedChunks ? `~${lc.estimatedChunks} chunks` : "Partial";
-              chunkCell = `<span style="color:var(--amber);font-weight:600;">${pctStr} (${chunkStr})</span><div style="font-size:10.5px;color:var(--dim);" title="Full 1-shot whale dump margin: ${lc.netLiquidatorMarginBps} bps">Route: ${lc.route}</div>`;
+              statusBadge = `<span class="badge amber">REFILL / BACKSTOP</span>`;
+              const pctStr = lc.clearablePctOfLargest !== undefined ? `${lc.clearablePctOfLargest}% in 1st tx` : "Partial";
+              const refillNote =
+                m.collateralKind === "PT-USDat"
+                  ? `Pool ${fmtUsd(pools.curveUsdatUsdc.usdcBalance)} USDC · needs USDat arb/primary refill`
+                  : `Pool ${fmtUsd(pools.curveSusdatUsdc.usdcBalance)} USDC · needs arb/backstop refill`;
+              chunkCell = `<span style="color:var(--amber);font-weight:600;">${pctStr}</span><div style="font-size:10.5px;color:var(--dim);" title="Full 1-shot dump margin: ${lc.netLiquidatorMarginBps} bps | Route: ${lc.route}">${refillNote}</div>`;
             }
           }
 
@@ -972,7 +979,12 @@
       // Warnings banner
       const warnings = [];
       if (underwaterOnEntry) {
-        warnings.push(`UNDERWATER ON ENTRY (HF ${hf.toFixed(2)}): ${m.label}'s ${m.oracleVsNavPct}% oracle-vs-NAV haircut makes ${lev.toFixed(1)}x immediately liquidatable.`);
+        const nominalLtvPct = (totalBorrow / totalCollat) * 100;
+        const reason =
+          nominalLtvPct >= m.lltvPct
+            ? `nominal LTV (${nominalLtvPct.toFixed(1)}%) exceeds market LLTV (${m.lltvPct}%)`
+            : `${m.label}'s ${m.oracleVsNavPct}% oracle-vs-NAV discount pushes effective LTV past ${m.lltvPct}% LLTV`;
+        warnings.push(`UNDERWATER ON ENTRY (HF ${hf.toFixed(2)}): ${lev.toFixed(1)}x is immediately liquidatable because ${reason}.`);
       }
       if (exceedsIdle) {
         warnings.push(`EXCEEDS LIVE IDLE LIQUIDITY: ${fmtUsd(totalBorrow)} borrow requested vs ${fmtUsd(idleAvail)} idle ${m.loanSymbol} available (utilization hits ${(postUtil * 100).toFixed(1)}%, triggering Morpho's 90% IRM kink → ${postBorrowApy.toFixed(2)}% borrow APY).`);
