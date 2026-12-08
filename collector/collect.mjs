@@ -27,6 +27,8 @@ export const ADDRESSES = {
   SUSDAT: "0xD166337499E176bbC38a1FBd113Ab144e5bd2Df7",
   PT_SUSDAT_14JAN2027: "0x0b985C624Bb2949432cce77cfD246F01390A0517",
   PENDLE_SUSDAT_MARKET: "0xb6fe0f0811931a38aa97534bac3c147437223e38",
+  PT_USDAT_14JAN2027: "0xba96292eE7673E3b546cC90dB6d97111Cd9A314F",
+  PENDLE_USDAT_MARKET: "0x4ccf6deb3d1895373f604b418ff55d8adae8b846",
   WITHDRAWAL_QUEUE: "0x4Bc9FEC04F0F95e9b42a3EF18F3C96fB57923D2e",
   STRCON_ORACLE: "0x8201ff053Bb7C96c10Fb9611934C14142B2702dE",
   CURVE_SUSDAT_USDC: "0x04710a7B238386Da58EfAd8b65E150e5E17AA522",
@@ -49,6 +51,7 @@ const CURATED_MORPHO_MARKETS = [
     collateralDecimals: 18,
     lltv: 0.86,
     oracleAddress: "0x8fFd2A88193849e3c88e10fF9274d881d89432D7",
+    primary: true,
   },
   {
     id: "0x3c4a46caa1a56d375228b3bac4c744ff858e387c78e59c54ccfb32e251d00320",
@@ -60,6 +63,7 @@ const CURATED_MORPHO_MARKETS = [
     collateralDecimals: 18,
     lltv: 0.915,
     oracleAddress: "0x5228F1C53475EC7a7Be9099B5bC549268016461d",
+    primary: true,
   },
   {
     id: "0x582fdc4176da0ab5c65e086603ab9ecd9188e889e16efef6e35854cf14e15065",
@@ -71,6 +75,7 @@ const CURATED_MORPHO_MARKETS = [
     collateralDecimals: 18,
     lltv: 0.86,
     oracleAddress: "0x78e16Ed8a8ebC86B707316dC84BA7e3E74A3b23A",
+    primary: false,
   },
   {
     id: "0x7fb1a1db36cc77c1488cd79915ce05ee56c8d256515c20caae926ba74edc4687",
@@ -82,6 +87,10 @@ const CURATED_MORPHO_MARKETS = [
     collateralDecimals: 6,
     lltv: 0.915,
     oracleAddress: "0xf8D5E47A54DA277F3D6b8946D8D87969469CDC4D",
+    pendleMarket: ADDRESSES.PENDLE_SUSDAT_MARKET,
+    ptAddress: ADDRESSES.PT_SUSDAT_14JAN2027,
+    ptExpiry: "2027-01-14T00:00:00.000Z",
+    primary: true,
   },
   {
     id: "0xc7e49dd404825da16988955201ed22ecf8a7b25f0337db8a698d70d7a9f343ea",
@@ -93,6 +102,10 @@ const CURATED_MORPHO_MARKETS = [
     collateralDecimals: 6,
     lltv: 0.915,
     oracleAddress: "0x034f45AcCB8949e55366BEc6d4023d1C1E372Dad",
+    pendleMarket: ADDRESSES.PENDLE_USDAT_MARKET,
+    ptAddress: ADDRESSES.PT_USDAT_14JAN2027,
+    ptExpiry: "2027-01-14T00:00:00.000Z",
+    primary: true,
   },
   {
     id: "0xd8dd3e1d051eee97d1353a113982afac90612c775f393edea45ef7f20caec489",
@@ -104,6 +117,10 @@ const CURATED_MORPHO_MARKETS = [
     collateralDecimals: 6,
     lltv: 0.915,
     oracleAddress: "0x1f741cB8E43e82C0abD66bb2A724b013ee2fc26c",
+    pendleMarket: ADDRESSES.PENDLE_USDAT_MARKET,
+    ptAddress: ADDRESSES.PT_USDAT_14JAN2027,
+    ptExpiry: "2027-01-14T00:00:00.000Z",
+    primary: true,
   },
 ];
 
@@ -128,7 +145,7 @@ async function fetchJson(url, options = {}) {
     ...options,
     headers: {
       "Content-Type": "application/json",
-      "User-Agent": "saturn-liquidity-proof/0.2",
+      "User-Agent": "saturn-liquidity-proof/0.3",
       ...(options.headers || {}),
     },
     signal: AbortSignal.timeout(15000),
@@ -196,6 +213,17 @@ async function collectOracle(rpc, blockTag, blockTimestamp) {
   };
 }
 
+async function readLastKnownNav() {
+  try {
+    const raw = await fs.readFile(OUT_PATH, "utf8");
+    const prev = JSON.parse(raw);
+    const nav = prev?.vault?.sharePriceUsd ?? prev?.pools?.curveSusdatUsdc?.navUsedUsd;
+    return typeof nav === "number" && nav > 0 ? nav : null;
+  } catch {
+    return null;
+  }
+}
+
 async function collectVault(rpc, blockTag) {
   const v = ADDRESSES.SUSDAT;
   const q = ADDRESSES.WITHDRAWAL_QUEUE;
@@ -210,31 +238,39 @@ async function collectVault(rpc, blockTag) {
     depFeeHex,
     redFeeHex,
     queuePausedHex,
+    queueUnclaimedUsdatHex,
+    queuePendingSharesHex,
   ] = await Promise.all([
     rpc.tryEthCall(v, SELECTORS.totalAssets, blockTag),
     rpc.ethCall(v, SELECTORS.totalSupply, blockTag),
-    rpc.tryEthCall(
-      v,
-      SELECTORS.convertToAssets + padUint(10n ** 18n),
-      blockTag
-    ),
+    rpc.tryEthCall(v, SELECTORS.convertToAssets + padUint(10n ** 18n), blockTag),
     rpc.ethCall(v, SELECTORS.usdatBalance, blockTag),
     rpc.ethCall(v, SELECTORS.marketMode, blockTag),
     rpc.ethCall(v, SELECTORS.paused, blockTag),
     rpc.ethCall(v, SELECTORS.depositFeeBps, blockTag),
     rpc.ethCall(v, SELECTORS.redemptionFeeBps, blockTag),
     rpc.ethCall(q, SELECTORS.paused, blockTag),
+    // Processed & funded unclaimed USDat segregated inside WithdrawalQueueERC721
+    rpc.ethCall(ADDRESSES.USDAT, SELECTORS.balanceOf + padAddress(q), blockTag),
+    // Pending unprocessed sUSDat shares escrowed inside WithdrawalQueueERC721
+    rpc.ethCall(v, SELECTORS.balanceOf + padAddress(q), blockTag),
   ]);
 
-  const totalAssetsUsd = totalAssetsRes.ok
-    ? toFloat(decodeUint(totalAssetsRes.result), 6)
-    : null;
+  const totalAssetsUsd = totalAssetsRes.ok ? toFloat(decodeUint(totalAssetsRes.result), 6) : null;
   const totalSupplyShares = toFloat(decodeUint(totalSupplyHex), 18);
-  const sharePriceUsd = sharePriceRes.ok
-    ? toFloat(decodeUint(sharePriceRes.result), 6)
-    : null;
+  const sharePriceUsd = sharePriceRes.ok ? toFloat(decodeUint(sharePriceRes.result), 6) : null;
   const grossUsdatBalanceUsd = toFloat(decodeUint(usdatBalHex), 6);
   const marketModeNum = Number(decodeUint(modeHex));
+  const redemptionFeeBps = Number(decodeUint(redFeeHex));
+
+  const processedUnclaimedUsdatUsd = toFloat(decodeUint(queueUnclaimedUsdatHex), 6);
+  const pendingQueueShares = toFloat(decodeUint(queuePendingSharesHex), 18);
+
+  // Per StakedUSDat.redeemQueuedShares(): processed claims are already deducted from usdatBalance
+  // and transferred to WithdrawalQueueERC721. Pending unprocessed shares remain claims against usdatBalance.
+  const navForQueue = sharePriceUsd ?? (await readLastKnownNav()) ?? 1.0;
+  const pendingQueueNetUsdatUsd = pendingQueueShares * navForQueue * (1 - redemptionFeeBps / 10000);
+  const netUnencumberedUsdatUsd = Math.max(0, grossUsdatBalanceUsd - pendingQueueNetUsdatUsd);
 
   return {
     address: v,
@@ -242,23 +278,29 @@ async function collectVault(rpc, blockTag) {
     totalAssetsUsd,
     totalSupplyShares,
     sharePriceUsd,
-    grossUsdatBalanceUsd,
+    grossUsdatBalanceUsd: Number(grossUsdatBalanceUsd.toFixed(2)),
     grossUsdatPct:
       totalAssetsUsd && totalAssetsUsd > 0
         ? Number(((grossUsdatBalanceUsd / totalAssetsUsd) * 100).toFixed(2))
         : null,
-    grossUsdatNote:
-      "Gross shared vault USDat balance (usdatBalance()); does not subtract pending or processed withdrawal queue claims.",
+    pendingQueueShares: Number(pendingQueueShares.toFixed(2)),
+    pendingQueueEstUsdatUsd: Number(pendingQueueNetUsdatUsd.toFixed(2)),
+    processedUnclaimedUsdatUsd: Number(processedUnclaimedUsdatUsd.toFixed(2)),
+    netUnencumberedUsdatUsd: Number(netUnencumberedUsdatUsd.toFixed(2)),
+    netUnencumberedPct:
+      totalAssetsUsd && totalAssetsUsd > 0
+        ? Number(((netUnencumberedUsdatUsd / totalAssetsUsd) * 100).toFixed(2))
+        : null,
     marketMode: MARKET_MODE_NAMES[marketModeNum] || `Mode(${marketModeNum})`,
     marketModeCode: marketModeNum,
     vaultPaused: decodeBool(vaultPausedHex),
     queuePaused: decodeBool(queuePausedHex),
     depositFeeBps: Number(decodeUint(depFeeHex)),
-    redemptionFeeBps: Number(decodeUint(redFeeHex)),
+    redemptionFeeBps,
   };
 }
 
-// Quote exact sUSDat shares -> USDC via Curve CryptoPool, optionally hopping USDC -> USDT via 3pool.
+// Quote exact sUSDat shares -> USDC via Curve CryptoPool, optionally hopping to USDT (3pool) or AUSD (UniV3 QuoterV2).
 async function quoteSusdatSharesOut(rpc, sharesBigInt, loanSymbol, blockTag) {
   if (sharesBigInt <= 0n) return { ok: true, usdcOut: 0, loanOut: 0 };
   const curveRes = await rpc.tryEthCall(
@@ -280,7 +322,6 @@ async function quoteSusdatSharesOut(rpc, sharesBigInt, loanSymbol, blockTag) {
     return { ok: true, usdcOut, loanOut: toFloat(decodeUint(hopRes.result), 6) };
   }
   if (loanSymbol === "AUSD") {
-    // Uniswap v3 QuoterV2 quoteExactInputSingle((USDC, AUSD, usdcRaw, 100, 0))
     const callData =
       SELECTORS.quoteExactInputSingle +
       padAddress(ADDRESSES.USDC) +
@@ -295,8 +336,31 @@ async function quoteSusdatSharesOut(rpc, sharesBigInt, loanSymbol, blockTag) {
   return { ok: true, usdcOut, loanOut: usdcOut };
 }
 
-async function quoteCurveSusdatAtNav(rpc, usdNotional, sharePriceUsd, blockTag) {
-  const nav = sharePriceUsd || 0.97;
+// Quote exact USDat (6 dec) -> USDC via Curve StableSwapNG, optionally hopping to USDT via Curve 3pool.
+async function quoteUsdatRawOut(rpc, usdatRaw, loanSymbol, blockTag) {
+  if (usdatRaw <= 0n) return { ok: true, usdcOut: 0, loanOut: 0 };
+  const curveRes = await rpc.tryEthCall(
+    ADDRESSES.CURVE_USDAT_USDC,
+    SELECTORS.getDyInt + padInt(1) + padInt(0) + padUint(usdatRaw),
+    blockTag
+  );
+  if (!curveRes.ok) return { ok: false, error: curveRes.error, usdcOut: 0, loanOut: 0 };
+  const usdcRaw = decodeUint(curveRes.result);
+  const usdcOut = toFloat(usdcRaw, 6);
+
+  if (loanSymbol === "USDT") {
+    const hopRes = await rpc.tryEthCall(
+      ADDRESSES.CURVE_3POOL,
+      SELECTORS.getDyInt + padInt(1) + padInt(2) + padUint(usdcRaw),
+      blockTag
+    );
+    if (!hopRes.ok) return { ok: false, error: hopRes.error, usdcOut, loanOut: 0 };
+    return { ok: true, usdcOut, loanOut: toFloat(decodeUint(hopRes.result), 6) };
+  }
+  return { ok: true, usdcOut, loanOut: usdcOut };
+}
+
+async function quoteCurveSusdatAtNav(rpc, usdNotional, nav, blockTag) {
   const shares = BigInt(Math.round((usdNotional / nav) * 1e6)) * 10n ** 12n;
   const q = await quoteSusdatSharesOut(rpc, shares, "USDC", blockTag);
   if (!q.ok) {
@@ -322,25 +386,21 @@ async function quoteCurveSusdatAtNav(rpc, usdNotional, sharePriceUsd, blockTag) 
   };
 }
 
-// Compute exact seized sUSDat shares for a Morpho liquidation using the market's own oracle.price() + LLTV LIF.
-function calcSeizedSharesBigInt(debtUsd, oraclePriceRaw, lltvFloat, collateralDecimals) {
-  const debtRaw = BigInt(Math.round(debtUsd * 1e6)); // 6-dec loan token
+function calcSeizedBaseUnits(debtUsd, oraclePriceRaw, lltvFloat) {
+  const debtRaw = BigInt(Math.round(debtUsd * 1e6));
   const lifWad = BigInt(Math.round(morphoLif(lltvFloat) * 1e18));
-  // Morpho: seizedAssets = ceil(repaidAssets * LIF / 1e18 * 1e36 / oraclePrice)
-  // Since oraclePrice is scaled by 10^(36 + loanDec - collatDec), this returns exact collateral base units!
   const num = debtRaw * lifWad * 10n ** 18n;
   return (num + oraclePriceRaw - 1n) / oraclePriceRaw;
 }
 
-async function findMaxMarketCurveLiquidationUsd(rpc, oraclePriceRaw, lltvFloat, loanSymbol, blockTag) {
+async function findMaxSusdatCurveLiquidationUsd(rpc, oraclePriceRaw, lltvFloat, loanSymbol, blockTag) {
   let lo = 1000;
   let hi = 1_500_000;
   let best = 0;
   for (let i = 0; i < 12; i++) {
     const mid = Math.floor((lo + hi) / 2);
-    const seized = calcSeizedSharesBigInt(mid, oraclePriceRaw, lltvFloat, 18);
+    const seized = calcSeizedBaseUnits(mid, oraclePriceRaw, lltvFloat);
     const q = await quoteSusdatSharesOut(rpc, seized, loanSymbol, blockTag);
-    // Require >= 25 bps net margin over repaid debt to cover gas/MEV
     if (q.ok && q.loanOut >= mid * 1.0025) {
       best = mid;
       lo = mid + 1;
@@ -351,28 +411,54 @@ async function findMaxMarketCurveLiquidationUsd(rpc, oraclePriceRaw, lltvFloat, 
   return best;
 }
 
-async function quotePendlePtSusdatToUsdc(rpc, ptAmountFloat, blockTag) {
-  const ptRaw = BigInt(Math.round(ptAmountFloat * 1e6)).toString();
+// End-to-end Pendle PT -> underlying (sUSDat or USDat) -> Curve -> loanToken quote
+async function quotePtEndToEnd(rpc, cfg, ptRawBigInt, blockTag) {
   const dead = "0x000000000000000000000000000000000000dEaD";
+  const tokenOut = cfg.collateralKind === "PT-sUSDat" ? ADDRESSES.SUSDAT : ADDRESSES.USDAT;
   const url =
-    `https://api-v2.pendle.finance/core/v2/sdk/1/markets/${ADDRESSES.PENDLE_SUSDAT_MARKET}/swap` +
+    `https://api-v2.pendle.finance/core/v2/sdk/1/markets/${cfg.pendleMarket}/swap` +
     `?receiver=${dead}&slippage=0.05&enableAggregator=false` +
-    `&tokenIn=${ADDRESSES.PT_SUSDAT_14JAN2027}&tokenOut=${ADDRESSES.SUSDAT}&amountIn=${ptRaw}`;
+    `&tokenIn=${cfg.ptAddress}&tokenOut=${tokenOut}&amountIn=${ptRawBigInt.toString()}`;
   const res = await fetchJson(url);
-  const susdatOutRaw = BigInt(res?.data?.amountOut || "0");
+  const underOutRaw = BigInt(res?.data?.amountOut || "0");
   const pendleImpactBps = Math.abs(Number(res?.data?.priceImpact || 0)) * 10000;
-  const curveLeg = await quoteSusdatSharesOut(rpc, susdatOutRaw, "USDC", blockTag);
+
+  const curveLeg =
+    cfg.collateralKind === "PT-sUSDat"
+      ? await quoteSusdatSharesOut(rpc, underOutRaw, cfg.loanSymbol, blockTag)
+      : await quoteUsdatRawOut(rpc, underOutRaw, cfg.loanSymbol, blockTag);
+
   return {
-    ptIn: Number(ptAmountFloat.toFixed(2)),
-    susdatOut: Number(toFloat(susdatOutRaw, 18).toFixed(2)),
-    pendleImpactBps: Number(pendleImpactBps.toFixed(1)),
-    usdcOut: Number((curveLeg.usdcOut || 0).toFixed(2)),
     ok: curveLeg.ok,
+    pendleImpactBps: Number(pendleImpactBps.toFixed(1)),
+    loanOutUsd: Number((curveLeg.loanOut || 0).toFixed(2)),
   };
 }
 
+// Fast 6-step binary search for max profitable 1-tx PT liquidation (light on Pendle API)
+async function findMaxPtLiquidationUsd(rpc, cfg, oraclePriceRaw, blockTag) {
+  let lo = 25_000;
+  let hi = 500_000;
+  let best = 0;
+  for (let i = 0; i < 6; i++) {
+    const mid = Math.floor((lo + hi) / 2);
+    try {
+      const seizedPt = calcSeizedBaseUnits(mid, oraclePriceRaw, cfg.lltv);
+      const q = await quotePtEndToEnd(rpc, cfg, seizedPt, blockTag);
+      if (q.ok && q.loanOutUsd >= mid * 1.0025) {
+        best = mid;
+        lo = mid + 1;
+      } else {
+        hi = mid - 1;
+      }
+    } catch {
+      hi = mid - 1;
+    }
+  }
+  return best;
+}
+
 async function collectFluidDex49(rpc, blockTag) {
-  // Query Fluid Smart Lending Resolver (tokens live in Fluid Liquidity Layer, NOT DEX contract address)
   const res = await rpc.tryEthCall(
     ADDRESSES.FLUID_SL_RESOLVER,
     SELECTORS.getSmartLendingEntireData + padAddress(ADDRESSES.FLUID_SL_49),
@@ -390,8 +476,6 @@ async function collectFluidDex49(rpc, blockTag) {
       status: `QUERY_ERROR (${res.error})`,
     };
   }
-  // ABI tuple offset at word 0 -> struct starts at word 1:
-  // word 5: totalSupply (18 dec), word 7: token0Reserve (USDat, 6 dec), word 8: token1Reserve (USDC, 6 dec)
   const totalSupplyShares = toFloat(decodeUint(res.result, 5), 18);
   const usdatReserve = toFloat(decodeUint(res.result, 7), 6);
   const usdcReserve = toFloat(decodeUint(res.result, 8), 6);
@@ -407,17 +491,6 @@ async function collectFluidDex49(rpc, blockTag) {
     totalTvlUsd: Number(totalTvlUsd.toFixed(2)),
     status: totalTvlUsd >= 50_000 ? "SEEDED" : "DEPLOYED / UNSEEDED",
   };
-}
-
-async function readLastKnownNav() {
-  try {
-    const raw = await fs.readFile(OUT_PATH, "utf8");
-    const prev = JSON.parse(raw);
-    const nav = prev?.vault?.sharePriceUsd ?? prev?.pools?.curveSusdatUsdc?.navUsedUsd;
-    return typeof nav === "number" && nav > 0 ? nav : null;
-  } catch {
-    return null;
-  }
 }
 
 async function resolveNavFallback(rpc, blockTag) {
@@ -441,6 +514,7 @@ async function collectPools(rpc, sharePriceUsd, blockTag) {
     ? { nav: sharePriceUsd, source: "vault-onchain" }
     : await resolveNavFallback(rpc, blockTag);
   const nav = resolvedNav.nav;
+
   const susCurveUsdc = toFloat(decodeUint(susBal0), 6);
   const susCurveShares = toFloat(decodeUint(susBal1), 18);
   const susCurveSusdatUsd = susCurveShares * nav;
@@ -454,7 +528,6 @@ async function collectPools(rpc, sharePriceUsd, blockTag) {
     susSizes.map((sz) => quoteCurveSusdatAtNav(rpc, sz, nav, blockTag))
   );
 
-  // Use clean steps inside pool USDC depth + one stress step above depth
   const usdatSizes = [25_000, 100_000, 200_000, 300_000, 350_000, 500_000];
   const usdatCurveQuotes = await Promise.all(
     usdatSizes.map(async (sz) => {
@@ -505,11 +578,10 @@ async function collectPools(rpc, sharePriceUsd, blockTag) {
   };
 }
 
-async function collectMorpho(rpc, sharePriceUsd, blockTag) {
+async function collectMorpho(rpc, sharePriceUsd, blockTag, blockTimestamp) {
   const ids = CURATED_MORPHO_MARKETS.map((m) => m.id);
 
   // 1. Authoritative on-chain reads: IMorpho.market(id) + IMorphoOracle.price()
-  //    (Never breaks when Morpho GraphQL retires on 2027-01-31!)
   const onchainStates = await Promise.all(
     CURATED_MORPHO_MARKETS.map(async (cfg) => {
       const [mktHex, oracleRes] = await Promise.all([
@@ -541,7 +613,7 @@ async function collectMorpho(rpc, sharePriceUsd, blockTag) {
     })
   );
 
-  // 2. Fetch APY rates from Morpho REST API (/v0/blue/markets/1:<id>/state — survives 2027-01-31 GraphQL retirement!)
+  // 2. Morpho REST API (/v0/blue/markets/1:<id>/state) for exact AdaptiveCurveIRM rateAtTarget + APYs
   let restRates = {};
   let apiSource = "onchain";
   await Promise.all(
@@ -553,13 +625,14 @@ async function collectMorpho(rpc, sharePriceUsd, blockTag) {
         const rateAtTarget = Number(d.rate_at_target_per_second_wad) / 1e18;
         const u = onchainStates[idx].utilPct / 100;
         const fee = Number(d.fee_wad || "0") / 1e18;
-        // Morpho AdaptiveCurveIRM curve: target = 0.90, curveSteepness = 4
         const err = u > 0.9 ? (u - 0.9) / 0.1 : (u - 0.9) / 0.9;
         const coeff = u > 0.9 ? 3 : 0.75;
         const borrowRatePerSec = rateAtTarget * (1 + coeff * err);
         const borrowApyPct = (Math.exp(borrowRatePerSec * 31536000) - 1) * 100;
         const supplyApyPct = borrowApyPct * u * (1 - fee);
         restRates[cfg.id.toLowerCase()] = {
+          rateAtTargetPerSec: rateAtTarget,
+          feePct: Number((fee * 100).toFixed(2)),
           borrowApyPct: Number(borrowApyPct.toFixed(2)),
           supplyApyPct: Number(supplyApyPct.toFixed(2)),
         };
@@ -570,19 +643,14 @@ async function collectMorpho(rpc, sharePriceUsd, blockTag) {
   );
   if (Object.keys(restRates).length > 0) apiSource = "onchain + morpho-rest";
 
-  // 3. Enrichment from Morpho GraphQL (borrower positions & warnings) with graceful degradation.
+  // 3. Morpho GraphQL enrichment for borrower positions & warnings
   let gqlMarkets = {};
   let positionsByMarket = {};
-
   try {
     const qMarkets = `
       query($ids: [String!]) {
         markets(first: 20, where: { chainId_in: [1], uniqueKey_in: $ids }) {
-          items {
-            marketId
-            state { supplyApy borrowApy }
-            warnings { type level }
-          }
+          items { marketId state { supplyApy borrowApy } warnings { type level } }
         }
       }
     `;
@@ -595,7 +663,7 @@ async function collectMorpho(rpc, sharePriceUsd, blockTag) {
     }
     apiSource = apiSource + " + graphql";
   } catch {
-    // Core state & REST APYs remain populated even if GraphQL retires
+    // Core state & REST APYs remain intact
   }
 
   try {
@@ -641,6 +709,7 @@ async function collectMorpho(rpc, sharePriceUsd, blockTag) {
   for (let i = 0; i < CURATED_MORPHO_MARKETS.length; i++) {
     const cfg = CURATED_MORPHO_MARKETS[i];
     const oc = onchainStates[i];
+    const rr = restRates[cfg.id.toLowerCase()];
     const gm = gqlMarkets[cfg.id.toLowerCase()];
     const posList = positionsByMarket[cfg.id.toLowerCase()] || [];
 
@@ -651,11 +720,14 @@ async function collectMorpho(rpc, sharePriceUsd, blockTag) {
       return acc === null ? p.healthFactor : Math.min(acc, p.healthFactor);
     }, null);
 
-    // Oracle vs vault NAV haircut (for sUSDat collateral markets)
     const oracleVsNavPct =
       cfg.collateralKind === "sUSDat" && oc.oraclePriceUsd && sharePriceUsd
         ? Number((((oc.oraclePriceUsd - sharePriceUsd) / sharePriceUsd) * 100).toFixed(2))
         : null;
+
+    const daysToExpiry = cfg.ptExpiry
+      ? Math.max(0, Math.round((new Date(cfg.ptExpiry).getTime() - blockTimestamp * 1000) / 86400000))
+      : null;
 
     let liquidationCheck = null;
     let maxSingleTxClearUsd = null;
@@ -669,25 +741,24 @@ async function collectMorpho(rpc, sharePriceUsd, blockTag) {
           expectedLoanOutUsd: null,
           netLiquidatorProfitUsd: null,
           netLiquidatorMarginBps: null,
+          clearablePctOfLargest: 0,
+          estimatedChunks: null,
           status: "ORACLE_FROZEN",
         };
       } else {
-        maxSingleTxClearUsd = await findMaxMarketCurveLiquidationUsd(
+        maxSingleTxClearUsd = await findMaxSusdatCurveLiquidationUsd(
           rpc,
           oc.oraclePriceRaw,
           cfg.lltv,
           cfg.loanSymbol,
           blockTag
         );
-        const seizedBigInt = calcSeizedSharesBigInt(
-          largestBorrowUsd,
-          oc.oraclePriceRaw,
-          cfg.lltv,
-          18
-        );
+        const seizedBigInt = calcSeizedBaseUnits(largestBorrowUsd, oc.oraclePriceRaw, cfg.lltv);
         const q = await quoteSusdatSharesOut(rpc, seizedBigInt, cfg.loanSymbol, blockTag);
         const profitUsd = q.loanOut - largestBorrowUsd;
         const netMarginBps = largestBorrowUsd > 0 ? (profitUsd / largestBorrowUsd) * 10000 : bonusBps;
+        const clearablePct = largestBorrowUsd > 0 ? Math.min(100, (maxSingleTxClearUsd / largestBorrowUsd) * 100) : 100;
+        const chunks = maxSingleTxClearUsd > 0 ? Math.max(1, Math.ceil(largestBorrowUsd / maxSingleTxClearUsd)) : null;
 
         liquidationCheck = {
           route: `Morpho Callback -> Curve sUSDat/USDC${cfg.loanSymbol === "USDT" ? " -> 3pool USDT" : cfg.loanSymbol === "AUSD" ? " -> UniV3 AUSD" : ""}`,
@@ -696,26 +767,35 @@ async function collectMorpho(rpc, sharePriceUsd, blockTag) {
           expectedLoanOutUsd: Number(q.loanOut.toFixed(2)),
           netLiquidatorProfitUsd: Number(profitUsd.toFixed(2)),
           netLiquidatorMarginBps: Number(netMarginBps.toFixed(1)),
-          maxSingleTxClearUsd,
+          clearablePctOfLargest: Number(clearablePct.toFixed(1)),
+          estimatedChunks: chunks,
           status: netMarginBps >= 25 ? "CLEARS_PROFITABLY" : "PARTIAL_OR_BACKSTOP",
         };
       }
-    } else if (cfg.collateralKind === "PT-sUSDat" && oc.oracleLive && oc.oraclePriceRaw && largestBorrowUsd > 100) {
-      // End-to-end PT-sUSDat -> Pendle AMM -> sUSDat -> Curve -> USDC live exit quote
+    } else if (cfg.pendleMarket && oc.oracleLive && oc.oraclePriceRaw && largestBorrowUsd > 100) {
+      // Full live end-to-end liquidation proof for PT-sUSDat AND PT-USDat markets!
       try {
-        const seizedPtRaw = calcSeizedSharesBigInt(largestBorrowUsd, oc.oraclePriceRaw, cfg.lltv, 6);
-        const seizedPtFloat = toFloat(seizedPtRaw, 6);
-        const ptQuote = await quotePendlePtSusdatToUsdc(rpc, seizedPtFloat, blockTag);
-        const profitUsd = ptQuote.usdcOut - largestBorrowUsd;
+        maxSingleTxClearUsd = await findMaxPtLiquidationUsd(rpc, cfg, oc.oraclePriceRaw, blockTag);
+        const seizedPt = calcSeizedBaseUnits(largestBorrowUsd, oc.oraclePriceRaw, cfg.lltv);
+        const ptQuote = await quotePtEndToEnd(rpc, cfg, seizedPt, blockTag);
+        const profitUsd = ptQuote.loanOutUsd - largestBorrowUsd;
         const netMarginBps = (profitUsd / largestBorrowUsd) * 10000;
+        const clearablePct = Math.min(100, (maxSingleTxClearUsd / largestBorrowUsd) * 100);
+        const chunks = maxSingleTxClearUsd > 0 ? Math.max(1, Math.ceil(largestBorrowUsd / maxSingleTxClearUsd)) : null;
+
         liquidationCheck = {
-          route: "Pendle AMM (PT->sUSDat) -> Curve sUSDat/USDC",
+          route:
+            cfg.collateralKind === "PT-sUSDat"
+              ? "Pendle AMM -> sUSDat -> Curve USDC"
+              : `Pendle AMM -> USDat -> Curve USDC${cfg.loanSymbol === "USDT" ? " -> 3pool USDT" : ""}`,
           largestBorrowerDebtUsd: Number(largestBorrowUsd.toFixed(2)),
-          seizedShares: ptQuote.ptIn,
+          seizedShares: Number(toFloat(seizedPt, 6).toFixed(2)),
           pendleImpactBps: ptQuote.pendleImpactBps,
-          expectedLoanOutUsd: ptQuote.usdcOut,
+          expectedLoanOutUsd: ptQuote.loanOutUsd,
           netLiquidatorProfitUsd: Number(profitUsd.toFixed(2)),
           netLiquidatorMarginBps: Number(netMarginBps.toFixed(1)),
+          clearablePctOfLargest: Number(clearablePct.toFixed(1)),
+          estimatedChunks: chunks,
           status: netMarginBps >= 25 ? "CLEARS_PROFITABLY" : "PARTIAL_OR_BACKSTOP",
         };
       } catch {
@@ -726,6 +806,7 @@ async function collectMorpho(rpc, sharePriceUsd, blockTag) {
     markets.push({
       marketId: cfg.id,
       label: cfg.label,
+      primary: cfg.primary,
       collateralKind: cfg.collateralKind,
       loanSymbol: cfg.loanSymbol,
       collateralSymbol: cfg.collateralSymbol,
@@ -736,15 +817,19 @@ async function collectMorpho(rpc, sharePriceUsd, blockTag) {
       oracleVsNavPct,
       lltvPct: Number((cfg.lltv * 100).toFixed(1)),
       liquidationBonusBps: bonusBps,
+      ptExpiry: cfg.ptExpiry ?? null,
+      daysToExpiry,
       supplyUsd: Number(oc.supplyUsd.toFixed(2)),
       borrowUsd: Number(oc.borrowUsd.toFixed(2)),
       idleLiquidityUsd: Number(oc.idleUsd.toFixed(2)),
       utilizationPct: Number(oc.utilPct.toFixed(2)),
+      rateAtTargetPerSec: rr?.rateAtTargetPerSec ?? null,
+      feePct: rr?.feePct ?? 0,
       supplyApyPct:
-        restRates[cfg.id.toLowerCase()]?.supplyApyPct ??
+        rr?.supplyApyPct ??
         (gm?.state?.supplyApy !== undefined ? Number((gm.state.supplyApy * 100).toFixed(2)) : null),
       borrowApyPct:
-        restRates[cfg.id.toLowerCase()]?.borrowApyPct ??
+        rr?.borrowApyPct ??
         (gm?.state?.borrowApy !== undefined ? Number((gm.state.borrowApy * 100).toFixed(2)) : null),
       borrowerCount: posList.length || null,
       largestBorrowerUsd: Number(largestBorrowUsd.toFixed(2)),
@@ -794,7 +879,7 @@ export async function collectSnapshot({ write = true } = {}) {
 
   const [pools, morphoResult] = await Promise.all([
     collectPools(rpc, vault.sharePriceUsd, blockTag),
-    collectMorpho(rpc, vault.sharePriceUsd, blockTag),
+    collectMorpho(rpc, vault.sharePriceUsd, blockTag, blockTimestamp),
   ]);
 
   const morphoMarkets = morphoResult.markets;
@@ -822,27 +907,20 @@ export async function collectSnapshot({ write = true } = {}) {
       rpcUsed: rpc.activeRpc,
       morphoDataSource: morphoResult.apiSource,
       disclaimer:
-        "Live read-only on-chain snapshot for technical & risk transparency. Executable quotes apply to the sampled block only and are not guaranteed execution commitments.",
+        "Read-only on-chain snapshot for technical & risk transparency. Executable quotes apply to the sampled block only and are not guaranteed execution commitments.",
     },
     summary: {
       vaultTvlUsd: vault.totalAssetsUsd,
       grossUsdatBalanceUsd: vault.grossUsdatBalanceUsd,
-      grossUsdatPct: vault.grossUsdatPct,
-      totalMorphoSupplyUsd: Number(
-        morphoMarkets.reduce((s, m) => s + m.supplyUsd, 0).toFixed(2)
-      ),
-      totalMorphoBorrowUsd: Number(
-        morphoMarkets.reduce((s, m) => s + m.borrowUsd, 0).toFixed(2)
-      ),
-      susdatMorphoBorrowUsd: Number(
-        susdatMorpho.reduce((s, m) => s + m.borrowUsd, 0).toFixed(2)
-      ),
-      ptSusdatMorphoBorrowUsd: Number(
-        ptSusdatMorpho.reduce((s, m) => s + m.borrowUsd, 0).toFixed(2)
-      ),
-      ptUsdatMorphoBorrowUsd: Number(
-        ptUsdatMorpho.reduce((s, m) => s + m.borrowUsd, 0).toFixed(2)
-      ),
+      netUnencumberedUsdatUsd: vault.netUnencumberedUsdatUsd,
+      netUnencumberedPct: vault.netUnencumberedPct,
+      pendingQueueEstUsdatUsd: vault.pendingQueueEstUsdatUsd,
+      processedUnclaimedUsdatUsd: vault.processedUnclaimedUsdatUsd,
+      totalMorphoSupplyUsd: Number(morphoMarkets.reduce((s, m) => s + m.supplyUsd, 0).toFixed(2)),
+      totalMorphoBorrowUsd: Number(morphoMarkets.reduce((s, m) => s + m.borrowUsd, 0).toFixed(2)),
+      susdatMorphoBorrowUsd: Number(susdatMorpho.reduce((s, m) => s + m.borrowUsd, 0).toFixed(2)),
+      ptSusdatMorphoBorrowUsd: Number(ptSusdatMorpho.reduce((s, m) => s + m.borrowUsd, 0).toFixed(2)),
+      ptUsdatMorphoBorrowUsd: Number(ptUsdatMorpho.reduce((s, m) => s + m.borrowUsd, 0).toFixed(2)),
       maxCurveClearUsdcMarketUsd: usdcMkt?.maxSingleTxClearUsd ?? null,
       maxCurveClearUsdtMarketUsd: usdtMkt?.maxSingleTxClearUsd ?? null,
       organicCarrySpreadBps,
@@ -870,16 +948,20 @@ if (import.meta.url === `file://${process.argv[1]}`) {
       {
         block: snap.meta.blockNumber,
         oracle: `${snap.oracle.statusText} (${snap.oracle.deviationBps}/${snap.oracle.deviationLimitBps} bps)`,
-        vaultTvlUsd: snap.vault.totalAssetsUsd,
-        grossUsdatBalanceUsd: snap.vault.grossUsdatBalanceUsd,
-        fluidDex49: snap.pools.fluidDex49,
+        vault: {
+          tvlUsd: snap.vault.totalAssetsUsd,
+          grossUsdatUsd: snap.vault.grossUsdatBalanceUsd,
+          pendingQueueEstUsd: snap.vault.pendingQueueEstUsdatUsd,
+          netUnencumberedUsd: snap.vault.netUnencumberedUsdatUsd,
+          processedUnclaimedUsd: snap.vault.processedUnclaimedUsdatUsd,
+        },
         markets: snap.morphoMarkets.map((m) => ({
           label: m.label,
-          oraclePriceUsd: m.oraclePriceUsd,
-          oracleVsNavPct: m.oracleVsNavPct,
-          largestBorrowerUsd: m.largestBorrowerUsd,
-          maxSingleTxClearUsd: m.maxSingleTxClearUsd,
-          netMarginBps: m.liquidationCheck?.netLiquidatorMarginBps ?? null,
+          borrowUsd: m.borrowUsd,
+          largestUsd: m.largestBorrowerUsd,
+          max1TxUsd: m.maxSingleTxClearUsd,
+          clearablePct: m.liquidationCheck?.clearablePctOfLargest ?? null,
+          chunks: m.liquidationCheck?.estimatedChunks ?? null,
           status: m.liquidationCheck?.status ?? "N/A",
         })),
       },
