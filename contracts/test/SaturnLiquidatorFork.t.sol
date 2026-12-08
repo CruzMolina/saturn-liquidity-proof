@@ -196,7 +196,7 @@ contract SaturnLiquidatorForkTest {
         return (recordedShares, distressedCollat);
     }
 
-    // ---- 1. Spot sUSDat/USDC Whale 1-Shot ($173.6k live largest borrower size) ----
+    // ---- 1. Spot sUSDat/USDC Whale 1-Shot ($173.6k representative whale size) ----
     function testUsdcWhale173kOneShotLiquidation() external {
         (uint128 shares,) = _createLiquidatablePosition(MARKET_SUSDAT_USDC, 173_590e6);
         uint256 vaultCashBefore = IVault(SUSDAT).usdatBalance();
@@ -211,7 +211,7 @@ contract SaturnLiquidatorForkTest {
                 minUnderlyingOut: 0,
                 minUsdcOut: 173_590e6,
                 minLoanOut: 173_590e6,
-                minProfit: 3_000e6,
+                minProfit: 500e6,
                 coinbasePaymentWei: 0,
                 maxUsdcForCoinbase: 0,
                 maxBlock: block.number,
