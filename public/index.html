@@ -954,17 +954,27 @@
       document.getElementById("kv-shared-usdc-sub").textContent =
         `${fmtUsd(pools.curveSusdatUsdc.usdcBalance)} sUSDat pool + ${fmtUsd(pools.curveUsdatUsdc.usdcBalance)} USDat pool (shared across 5 markets)`;
 
-      // Populate Simulator Select (primary markets only — default to a market with live pre-kink capacity)
+      // Populate Simulator Select (primary markets only — prefer positive-carry markets with >= $25k pre-kink headroom)
       const sel = document.getElementById("sim-market");
       if (sel.options.length === 0) {
         sel.innerHTML = primaryMarkets
           .map((m) => `<option value="${m.marketId}">${m.label} (Idle ${fmtUsd(m.idleLiquidityUsd)} · Borrow ${m.borrowApyPct !== null ? m.borrowApyPct.toFixed(2) + "%" : "n/a"})</option>`)
           .join("");
         const preKinkOf = (m) => Math.max(0, (m.supplyUsd || 0) * 0.9 - (m.borrowUsd || 0));
+        const yieldOf = (m) =>
+          m.collateralKind === "PT-sUSDat" ? (pSus?.impliedApyPct ?? 11.0)
+            : m.collateralKind === "PT-USDat" ? (pUsd?.impliedApyPct ?? 6.5)
+              : 11.0;
+        const carryOf = (m) => yieldOf(m) - (m.borrowApyPct ?? 6.0);
         const ptOpt = primaryMarkets.find((m) => m.collateralKind === "PT-sUSDat");
+        const posCarryViable = primaryMarkets
+          .filter((m) => preKinkOf(m) >= 25000 && carryOf(m) > 0)
+          .sort((a, b) => carryOf(b) - carryOf(a) || preKinkOf(b) - preKinkOf(a));
         const bestCap = [...primaryMarkets].sort((a, b) => preKinkOf(b) - preKinkOf(a))[0];
-        if (ptOpt && preKinkOf(ptOpt) >= 25000) {
+        if (ptOpt && preKinkOf(ptOpt) >= 25000 && carryOf(ptOpt) > 0) {
           sel.value = ptOpt.marketId;
+        } else if (posCarryViable.length > 0) {
+          sel.value = posCarryViable[0].marketId;
         } else if (bestCap) {
           sel.value = bestCap.marketId;
         }
