@@ -8,6 +8,6 @@
     "collect": "node collector/collect.mjs",
     "serve": "node server.mjs",
     "monitor": "node bot/monitor.mjs",
-    "test:fork": "forge test --fork-url https://eth.drpc.org -vv"
+    "test:fork": "forge test --fork-url https://ethereum-rpc.publicnode.com --threads 2 -vv"
   }
 }

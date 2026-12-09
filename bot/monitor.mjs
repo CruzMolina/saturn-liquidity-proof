@@ -1,28 +1,83 @@
-// Read-only permissionless liquidation opportunity scanner for Saturn sUSDat Morpho markets.
-// Zero private keys, zero broadcasts. Uses each market's exact on-chain oracle.price() + live Curve quotes.
+// Read-only permissionless liquidation opportunity scanner for ALL 6 Saturn Morpho Blue markets
+// (sUSDat/USDC, sUSDat/USDT, sUSDat/AUSD, PT-sUSDat/USDC, PT-USDat/USDC, PT-USDat/USDT).
+// Zero private keys, zero broadcasts. Queries Morpho GraphQL locally for at-risk borrower addresses
+// without persisting private wallet addresses into public snapshot files.
 
 import { collectSnapshot } from "../collector/collect.mjs";
 
 const WATCH_HF_THRESHOLD = Number(process.env.WATCH_HF || "1.15");
+const MORPHO_GQL = "https://api.morpho.org/graphql";
+
+async function fetchAtRiskBorrowers(marketIds) {
+  const query = `
+    query ($keys: [String!]) {
+      marketPositions(
+        first: 200
+        where: { chainId_in: [1], marketUniqueKey_in: $keys, borrowShares_gte: 1 }
+        orderBy: HealthFactor
+        orderDirection: Asc
+      ) {
+        items {
+          healthFactor
+          market { marketId }
+          user { address }
+          state { borrowAssetsUsd borrowShares collateral }
+        }
+      }
+    }
+  `;
+  try {
+    const res = await fetch(MORPHO_GQL, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ query, variables: { keys: marketIds } }),
+    });
+    if (!res.ok) return new Map();
+    const json = await res.json();
+    const byMarket = new Map();
+    for (const item of json?.data?.marketPositions?.items || []) {
+      const hf = Number(item.healthFactor);
+      const borrowUsd = Number(item.state?.borrowAssetsUsd || 0);
+      if (!Number.isFinite(hf) || hf > WATCH_HF_THRESHOLD || borrowUsd < 100) continue;
+      const key = item.market?.marketId?.toLowerCase();
+      if (!key) continue;
+      if (!byMarket.has(key)) byMarket.set(key, []);
+      byMarket.get(key).push({
+        borrower: item.user?.address,
+        healthFactor: hf,
+        borrowUsd,
+        borrowShares: String(item.state?.borrowShares || "0"),
+        collateral: String(item.state?.collateral || "0"),
+      });
+    }
+    return byMarket;
+  } catch {
+    return new Map();
+  }
+}
 
 async function runOnce() {
   const snap = await collectSnapshot({ write: false });
+  const marketIds = snap.morphoMarkets.map((m) => m.marketId);
+  const atRiskByMarket = await fetchAtRiskBorrowers(marketIds);
+
   const ts = new Date().toISOString();
-  console.log(`\n[${ts}] Block #${snap.meta.blockNumber} | Oracle: ${snap.oracle.statusText} (${snap.oracle.deviationBps}/${snap.oracle.deviationLimitBps} bps)`);
   console.log(
-    `Curve sUSDat/USDC: $${snap.pools.curveSusdatUsdc.usdcBalance.toLocaleString()} USDC (${snap.pools.curveSusdatUsdc.usdcSharePct}% share) | Max 1-tx clear (live market oracle): $${(snap.summary.maxCurveClearUsdcMarketUsd ?? 0).toLocaleString()} (sUSDat/USDC) / $${(snap.summary.maxCurveClearUsdtMarketUsd ?? 0).toLocaleString()} (sUSDat/USDT)`
+    `\n[${ts}] Block #${snap.meta.blockNumber} | Oracle: ${snap.oracle.statusText} (${snap.oracle.deviationBps}/${snap.oracle.deviationLimitBps} bps)`
+  );
+  console.log(
+    `Curve sUSDat/USDC: $${snap.pools.curveSusdatUsdc.usdcBalance.toLocaleString()} USDC (${snap.pools.curveSusdatUsdc.usdcSharePct}%) | Curve USDat/USDC: $${snap.pools.curveUsdatUsdc.usdcBalance.toLocaleString()} USDC (${snap.pools.curveUsdatUsdc.usdcSharePct}%)`
   );
 
   for (const m of snap.morphoMarkets) {
-    if (m.collateralKind !== "sUSDat" && m.collateralKind !== "PT-sUSDat") continue;
+    if (m.borrowUsd < 100) continue;
     const hfStr = m.minHealthFactor !== null ? m.minHealthFactor.toFixed(4) : "n/a";
     const status = m.liquidationCheck?.status || "N/A";
-    const margin =
-      m.liquidationCheck?.netLiquidatorMarginBps !== null && m.liquidationCheck?.netLiquidatorMarginBps !== undefined
-        ? `${m.liquidationCheck.netLiquidatorMarginBps > 0 ? "+" : ""}${m.liquidationCheck.netLiquidatorMarginBps} bps`
-        : "n/a";
+    const clearStr = m.maxSingleTxClearUsd ? `$${Math.round(m.maxSingleTxClearUsd).toLocaleString()}` : "n/a";
     const oracleNote =
-      m.oracleVsNavPct !== null ? `oracle $${m.oraclePriceUsd?.toFixed(4)} (${m.oracleVsNavPct}%)` : `oracle $${m.oraclePriceUsd?.toFixed(4)}`;
+      m.oracleVsNavPct !== null
+        ? `oracle $${m.oraclePriceUsd?.toFixed(4)} (${m.oracleVsNavPct}%)`
+        : `oracle $${m.oraclePriceUsd?.toFixed(4)}`;
     const flag =
       m.minHealthFactor !== null && m.minHealthFactor <= 1.0
         ? "🚨 LIQUIDATABLE"
@@ -31,8 +86,18 @@ async function runOnce() {
         : "✅ HEALTHY";
 
     console.log(
-      `  ${flag} | ${m.label.padEnd(25)} | Borrow: $${m.borrowUsd.toLocaleString().padStart(10)} | Min HF: ${hfStr.padStart(6)} | ${oracleNote.padEnd(24)} | Largest: $${m.largestBorrowerUsd.toLocaleString().padStart(10)} | Margin: ${margin.padStart(10)} (${status})`
+      `  ${flag} | ${m.label.padEnd(25)} | Borrow: $${Math.round(m.borrowUsd).toLocaleString().padStart(10)} | Min HF: ${hfStr.padStart(6)} | ${oracleNote.padEnd(24)} | Max 1-tx: ${clearStr.padStart(10)} (${status})`
     );
+
+    const targets = atRiskByMarket.get(m.marketId.toLowerCase()) || [];
+    for (const t of targets.slice(0, 3)) {
+      const recChunkUsd = m.maxSingleTxClearUsd
+        ? Math.min(t.borrowUsd, m.maxSingleTxClearUsd)
+        : t.borrowUsd;
+      console.log(
+        `      ↳ borrower=${t.borrower} | HF=${t.healthFactor.toFixed(4)} | debt=$${Math.round(t.borrowUsd).toLocaleString()} | borrowShares=${t.borrowShares} | rec1TxChunk≈$${Math.round(recChunkUsd).toLocaleString()}`
+      );
+    }
   }
 }
 

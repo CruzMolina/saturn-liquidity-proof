@@ -18,6 +18,7 @@ interface Vm {
     function expectRevert(bytes4) external;
     function expectPartialRevert(bytes4) external;
     function mockCall(address callee, bytes calldata data, bytes calldata returnData) external;
+    function mockCallRevert(address callee, bytes calldata data, bytes calldata revertData) external;
     function clearMockedCalls() external;
     function warp(uint256 newTimestamp) external;
     function startPrank(address sender) external;
@@ -144,6 +145,8 @@ contract SaturnBackstopForkTest {
     address private constant PT_USDAT = 0xba96292eE7673E3b546cC90dB6d97111Cd9A314F;
     address private constant MORPHO_ADAPTIVE_IRM = 0x870aC11D48B15DB9a138Cf899d20F13F79Ba00BC;
 
+    bytes32 private constant MARKET_SUSDAT_USDC =
+        0x3c4a46caa1a56d375228b3bac4c744ff858e387c78e59c54ccfb32e251d00320;
     bytes32 private constant MARKET_SUSDAT_USDT =
         0x9c714afc680250b6f9ecf759bf1c66ae36830a883194017453c9cb9c123d901f;
     bytes32 private constant MARKET_PT_SUSDAT_USDC =
@@ -154,6 +157,7 @@ contract SaturnBackstopForkTest {
     // Public protocol pools used solely on private fork to seed test state without disturbing Curve/Pendle
     address private constant SY_SUSDAT_DONOR = 0x8917F8c7Feb840b5837EDC7e128123baa2f289F9;
     address private constant SY_USDAT_DONOR = 0x7a7dE491e1BE5287874904e2b7c8488249A4D0a9;
+    address private constant AAVE_V3_POOL = 0x87870Bca3F3fD6335C3F4ce8392D69350B4fA4E2;
     address private constant AAVE_USDC_POOL = 0x98C23E9d8f34FEFb1B7BD6a91B7FF122F4e16F5c;
     address private constant AAVE_USDT_POOL = 0x23878914EFE38d27C4D67Ab83ed1b93A74D4086a;
 
@@ -1257,9 +1261,9 @@ contract SaturnBackstopForkTest {
         VM.expectPartialRevert(SaturnBackstopVault.PartialQueueChunkBelowMinimum.selector);
         backstop.settleHeldPt(PENDLE_SUSDAT_MKT, heldPtBal - 1, 0);
 
-        // 3. Cancelled NFT NAV continuity & pruning: queue a legitimate NFT, simulate operator cancellation returning
-        //    sUSDat shares to vault, verify 0-wei NAV drop BEFORE prune AND 0-wei NAV jump AFTER prune!
-        uint128 usdtShares = _createLiquidatablePositionFor(address(0xBEEF99), MARKET_SUSDAT_USDT, 50_000e6);
+        // 3. Cancelled NFT NAV continuity & pruning: queue a whale NFT (>= $125k immediate threshold), simulate
+        //    operator cancellation returning sUSDat shares to vault, verify 0-wei NAV drop BEFORE & 0-wei jump AFTER!
+        uint128 usdtShares = _createLiquidatablePositionFor(address(0xBEEF99), MARKET_SUSDAT_USDT, 150_000e6);
         VM.startPrank(KEEPER);
         (,,,, uint256 tid) = backstop.liquidateToBackstop(
             SaturnBackstopVault.BackstopLiquidationParams({
@@ -1268,9 +1272,9 @@ contract SaturnBackstopForkTest {
                 pendleMarket: address(0),
                 seizedAssets: 0,
                 repaidShares: usdtShares,
-                maxUsdcToDeploy: 52_000e6,
+                maxUsdcToDeploy: 155_000e6,
                 minUnderlyingOut: 0,
-                minVaultProfitUsdc: 1_000e6,
+                minVaultProfitUsdc: 3_000e6,
                 keeperRewardUsdc: 0,
                 maxBlock: block.number,
                 keeper: address(0),
@@ -1344,7 +1348,267 @@ contract SaturnBackstopForkTest {
         VM.clearMockedCalls();
     }
 
-    // ============ Proof 21: Basic Safety Reverts ============
+    // ============ Exploit Regression #14 (H-1 & H-2): Idle 1h Wallet-Hop & Flash-Loan EMA Bypass Blocked ============
+
+    function testIdleOneHourWalletHopBlockedAndCurveEmaCircuitBreakerHolds() external {
+        _seedBackstopVault(1_000_000e6);
+        uint256 attackerShares = _seedBackstopVaultFor(JIT_ATTACKER, 10_000_000e6);
+        require(backstop.utilizationBps() == 0, "expected 0% utilization");
+
+        // 1. Even when vault is 100% idle (utilizationBps() == 0), transferring shares after 1h MUST revert DepositLocked
+        VM.warp(block.timestamp + 1 hours + 1);
+        VM.startPrank(JIT_ATTACKER);
+        VM.expectPartialRevert(SaturnBackstopVault.DepositLocked.selector);
+        backstop.transfer(KEEPER, attackerShares);
+        VM.stopPrank();
+
+        // 2. Curve EMA price_oracle(0) < $0.997 blocks buyQueuedNft even if attacker flash-pumps spot get_dy >= $1.00
+        VM.startPrank(SY_SUSDAT_DONOR);
+        IERC20(SUSDAT).transfer(QUEUE_SELLER, 10_000e18);
+        VM.stopPrank();
+        VM.startPrank(QUEUE_SELLER);
+        uint256 nftId = IStakedUSDatVault(SUSDAT).requestRedeem(10_000e18, 0);
+        (bool ok,) =
+            WITHDRAWAL_QUEUE.call(abi.encodeWithSignature("approve(address,uint256)", address(backstop), nftId));
+        require(ok, "approve failed");
+
+        VM.mockCall(
+            CURVE_USDAT_USDC,
+            abi.encodeWithSignature("price_oracle(uint256)", uint256(0)),
+            abi.encode(uint256(0.99e18))
+        );
+        VM.mockCall(
+            CURVE_USDAT_USDC,
+            abi.encodeWithSignature("get_dy(int128,int128,uint256)", int128(1), int128(0), uint256(1_000e6)),
+            abi.encode(uint256(1_000e6))
+        );
+        VM.expectPartialRevert(SaturnBackstopVault.InsufficientOutput.selector);
+        backstop.buyQueuedNft(nftId, 0);
+        VM.stopPrank();
+        VM.clearMockedCalls();
+    }
+
+    // ============ Exploit Regression #15 (H-3): $6k Whale Slicing Batches Into Spot & Rate-Limits Queue Flushes ============
+
+    function testWhaleSlicingBatchesIntoSpotAndRateLimitsQueueFlushes() external {
+        _seedBackstopVault(2_000_000e6);
+        // Create 4 distressed $6.5k+ whales (each < $125k immediate threshold) -> slicing/small whales batch into spot
+        address[4] memory borrowers = [address(0x511C01), address(0x511C02), address(0x511C03), address(0x511C04)];
+        uint128[4] memory bShares;
+        for (uint256 i; i < 4; ++i) {
+            bShares[i] = _createLiquidatablePositionFor(borrowers[i], MARKET_SUSDAT_USDT, 6_500e6);
+        }
+
+        // First 3 liquidations (~$6.5k each, < $125k immediate threshold) -> ZERO NFT slots consumed!
+        VM.startPrank(KEEPER);
+        for (uint256 i; i < 3; ++i) {
+            (,,,, uint256 tid) = backstop.liquidateToBackstop(
+                SaturnBackstopVault.BackstopLiquidationParams({
+                    marketId: MARKET_SUSDAT_USDT,
+                    borrower: borrowers[i],
+                    pendleMarket: address(0),
+                    seizedAssets: 0,
+                    repaidShares: bShares[i],
+                    maxUsdcToDeploy: 7_500e6,
+                    minUnderlyingOut: 0,
+                    minVaultProfitUsdc: 0,
+                    keeperRewardUsdc: 0,
+                    maxBlock: block.number,
+                    keeper: address(0),
+                    holdPtToMaturity: false
+                })
+            );
+            require(tid == 0, "sliced <$100k liquidation consumed an NFT slot");
+        }
+        VM.stopPrank();
+        require(backstop.activeNftCount() == 0 && backstop.trackedSpotSusdat() >= 19_000e18, "slices did not batch");
+
+        // First flush succeeds and batches all 3 slices into ONE single NFT
+        (uint256 firstId,) = backstop.queueSpotSusdat();
+        require(firstId != 0 && backstop.activeNftCount() == 1, "first batched flush failed");
+
+        // 4th $6.5k liquidation cannot immediately mint a second NFT (6h SPOT_QUEUE_COOLDOWN enforced)
+        VM.startPrank(KEEPER);
+        backstop.liquidateToBackstop(
+            SaturnBackstopVault.BackstopLiquidationParams({
+                marketId: MARKET_SUSDAT_USDT,
+                borrower: borrowers[3],
+                pendleMarket: address(0),
+                seizedAssets: 0,
+                repaidShares: bShares[3],
+                maxUsdcToDeploy: 7_500e6,
+                minUnderlyingOut: 0,
+                minVaultProfitUsdc: 0,
+                keeperRewardUsdc: 0,
+                maxBlock: block.number,
+                keeper: address(0),
+                holdPtToMaturity: false
+            })
+        );
+        VM.stopPrank();
+        VM.expectRevert(SaturnBackstopVault.SpotQueueNotReady.selector);
+        backstop.queueSpotSusdat();
+    }
+
+    // ============ Exploit Regression #16 (H-4, M-2 & M-3): PT-USDat Oracle Floor, Reused USDT & PT-sUSDat Deposit Uplift ============
+
+    function testPtUsdatOracleFloorReusedUsdtAccountingAndPtSusdatDepositUplift() external {
+        _seedBackstopVault(2_000_000e6);
+
+        // 1. H-4: Pre-maturity PT-USDat liquidation with holdPtToMaturity == false enforces Morpho oracle floor
+        //    (Live $100k PT-USDat Pendle AMM swap incurs price impact below Morpho's 900s TWAP oracle -> reverts!)
+        uint128 ptUsdShares = _createLiquidatablePositionFor(address(0xBEEF71), MARKET_PT_USDAT_USDC, 100_000e6);
+        VM.startPrank(KEEPER);
+        VM.expectPartialRevert(SaturnBackstopVault.InsufficientOutput.selector);
+        backstop.liquidateToBackstop(
+            SaturnBackstopVault.BackstopLiquidationParams({
+                marketId: MARKET_PT_USDAT_USDC,
+                borrower: address(0xBEEF71),
+                pendleMarket: PENDLE_USDAT_MKT,
+                seizedAssets: 0,
+                repaidShares: ptUsdShares,
+                maxUsdcToDeploy: 105_000e6,
+                minUnderlyingOut: 0,
+                minVaultProfitUsdc: 0,
+                keeperRewardUsdc: 0,
+                maxBlock: block.number,
+                keeper: address(0),
+                holdPtToMaturity: false
+            })
+        );
+        VM.stopPrank();
+
+        // 2. M-2: Reused vault USDT balance MUST be counted in usdcDeployed so keeper cannot steal 20% of principal
+        VM.startPrank(AAVE_USDT_POOL);
+        _safeTransfer(USDT, address(backstop), 60_000e6);
+        VM.stopPrank();
+        uint128 usdtShares = _createLiquidatablePositionFor(address(0xBEEF72), MARKET_SUSDAT_USDT, 50_000e6);
+        VM.startPrank(KEEPER);
+        VM.expectPartialRevert(SaturnBackstopVault.KeeperRewardTooHigh.selector);
+        backstop.liquidateToBackstop(
+            SaturnBackstopVault.BackstopLiquidationParams({
+                marketId: MARKET_SUSDAT_USDT,
+                borrower: address(0xBEEF72),
+                pendleMarket: address(0),
+                seizedAssets: 0,
+                repaidShares: usdtShares,
+                maxUsdcToDeploy: 60_000e6,
+                minUnderlyingOut: 0,
+                minVaultProfitUsdc: 0,
+                keeperRewardUsdc: 1_000e6,
+                maxBlock: block.number,
+                keeper: KEEPER,
+                holdPtToMaturity: false
+            })
+        );
+        VM.stopPrank();
+
+        // 3. M-3: Held PT-sUSDat marks at Pendle 900s TWAP inside previewDeposit() so whales cannot dilute -5.5% haircut
+        uint128 ptSusShares = _createLiquidatablePosition(MARKET_PT_SUSDAT_USDC, 770_105e6);
+        VM.startPrank(KEEPER);
+        backstop.liquidateToBackstop(
+            SaturnBackstopVault.BackstopLiquidationParams({
+                marketId: MARKET_PT_SUSDAT_USDC,
+                borrower: BORROWER,
+                pendleMarket: PENDLE_SUSDAT_MKT,
+                seizedAssets: 0,
+                repaidShares: ptSusShares,
+                maxUsdcToDeploy: 775_000e6,
+                minUnderlyingOut: 0,
+                minVaultProfitUsdc: 12_000e6,
+                keeperRewardUsdc: 0,
+                maxBlock: block.number,
+                keeper: address(0),
+                holdPtToMaturity: true
+            })
+        );
+        VM.stopPrank();
+
+        uint256 rawGrossShares =
+            (1_000_000e6 * (backstop.totalSupply() + 1e6)) / (backstop.grossAssets() + 1e6);
+        uint256 actualDepositShares = backstop.previewDeposit(1_000_000e6);
+        require(actualDepositShares < rawGrossShares - 10_000e6, "previewDeposit did not price in PT-sUSDat TWAP uplift");
+    }
+
+    // ============ Exploit Regression #17 (M-1, L-1 & L-3): <10 sUSDat Dust Weekend Safe, MaxUint PT Sweep & Aave Cap Fallback ============
+
+    function testSub10ShareDustWeekendSafeMaxUintPtSweepAndAaveCapFallback() external {
+        _seedBackstopVault(2_000_000e6);
+
+        // 1. M-1: Full $2 self-liquidation (< 10 sUSDat dust) MUST NOT brick weekend oracle freeze
+        uint128 dustShares = _createLiquidatablePositionFor(address(0xBEEF73), MARKET_SUSDAT_USDC, 2e6);
+        VM.startPrank(KEEPER);
+        backstop.liquidateToBackstop(
+            SaturnBackstopVault.BackstopLiquidationParams({
+                marketId: MARKET_SUSDAT_USDC,
+                borrower: address(0xBEEF73),
+                pendleMarket: address(0),
+                seizedAssets: 0,
+                repaidShares: dustShares,
+                maxUsdcToDeploy: 5e6,
+                minUnderlyingOut: 0,
+                minVaultProfitUsdc: 0,
+                keeperRewardUsdc: 0,
+                maxBlock: block.number,
+                keeper: address(0),
+                holdPtToMaturity: false
+            })
+        );
+        VM.stopPrank();
+        require(backstop.trackedSpotSusdat() > 0 && backstop.trackedSpotSusdat() < 10e18, "expected <10 sUSDat dust");
+
+        VM.mockCall(STRCON_ORACLE, abi.encodeCall(ISTRConOracle.getPrice, ()), bytes(""));
+        require(backstop.grossAssets() >= 1_999_990e6, "sub-10 sUSDat dust bricked weekend grossAssets()");
+        uint256 depShares = _seedBackstopVaultFor(JIT_ATTACKER, 5_000e6);
+        require(depShares > 0, "sub-10 sUSDat dust bricked weekend deposit()");
+        VM.clearMockedCalls();
+
+        // 2. L-1: 1-wei PT donation cannot front-run settleHeldPt(..., type(uint256).max, 0)
+        uint128 ptShares = _createLiquidatablePositionFor(address(0xBEEF74), MARKET_PT_USDAT_USDC, 25_000e6);
+        VM.startPrank(KEEPER);
+        backstop.liquidateToBackstop(
+            SaturnBackstopVault.BackstopLiquidationParams({
+                marketId: MARKET_PT_USDAT_USDC,
+                borrower: address(0xBEEF74),
+                pendleMarket: PENDLE_USDAT_MKT,
+                seizedAssets: 0,
+                repaidShares: ptShares,
+                maxUsdcToDeploy: 26_000e6,
+                minUnderlyingOut: 0,
+                minVaultProfitUsdc: 300e6,
+                keeperRewardUsdc: 0,
+                maxBlock: block.number,
+                keeper: address(0),
+                holdPtToMaturity: true
+            })
+        );
+        VM.stopPrank();
+        // Front-run with 1 wei of PT-USDat before post-maturity full sweep
+        VM.startPrank(MORPHO);
+        IERC20(PT_USDAT).transfer(address(backstop), 1);
+        VM.stopPrank();
+        VM.warp(1_799_884_800 + 3600);
+        (uint256 usdatOut,) = backstop.settleHeldPt(PENDLE_USDAT_MKT, type(uint256).max, 0);
+        require(usdatOut > 25_000e6 && backstop.activePtCount() == 0, "max-uint PT full sweep failed");
+
+        // 3. L-3: If Aave v3 supply cap reverts, fillUsdatForUsdc() MUST still succeed keeping USDC safely idle
+        VM.mockCallRevert(
+            AAVE_V3_POOL,
+            abi.encodeWithSignature("supply(address,uint256,address,uint16)"),
+            abi.encodeWithSignature("Error(string)", "SUPPLY_CAP_EXCEEDED")
+        );
+        VM.startPrank(AAVE_USDC_POOL);
+        _safeTransfer(USDC, MM_FILLER, usdatOut);
+        VM.stopPrank();
+        VM.startPrank(MM_FILLER);
+        IERC20(USDC).approve(address(backstop), usdatOut);
+        uint256 filledUsdc = backstop.fillUsdatForUsdc(usdatOut);
+        VM.stopPrank();
+        require(filledUsdc > 25_000e6 && IERC20(USDC).balanceOf(address(backstop)) >= filledUsdc, "Aave cap fallback failed");
+        VM.clearMockedCalls();
+    }
+
+    // ============ Proof 25: Basic Safety Reverts ============
 
     function testBackstopSafetyReverts() external {
         VM.expectRevert(SaturnBackstopVault.BadCallback.selector);

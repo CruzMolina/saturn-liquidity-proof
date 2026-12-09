@@ -263,7 +263,7 @@ contract SaturnMorphoLiquidator {
 
     // ============ Execution Guard ============
 
-    bytes32 private expectedCallbackHash;
+    bytes32 private transient expectedCallbackHash;
 
     struct LiquidationParams {
         bytes32 marketId;
@@ -426,6 +426,7 @@ contract SaturnMorphoLiquidator {
         if (msg.sender != MORPHO || expectedCallbackHash == bytes32(0) || keccak256(data) != expectedCallbackHash) {
             revert BadCallback();
         }
+        expectedCallbackHash = bytes32(0);
 
         CallbackPayload memory payload = abi.decode(data, (CallbackPayload));
 
