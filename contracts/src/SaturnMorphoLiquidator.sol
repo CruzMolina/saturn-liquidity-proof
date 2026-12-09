@@ -366,8 +366,9 @@ contract SaturnMorphoLiquidator {
             scaleNum < scaleDen ? (params.minUsdcOut * scaleNum) / scaleDen : params.minUsdcOut;
         uint256 effMinLoanOut =
             scaleNum < scaleDen ? (params.minLoanOut * scaleNum) / scaleDen : params.minLoanOut;
-        uint256 effMinProfit =
-            scaleNum < scaleDen ? (params.minProfit * scaleNum) / scaleDen : params.minProfit;
+        // Keep `minProfit` unscaled as an absolute gas/profit floor so a tiny front-run residual
+        // can never truncate the profit check toward 0 and execute at a net gas loss.
+        uint256 effMinProfit = params.minProfit;
 
         uint256 startingCollateralBal = IERC20(mp.collateralToken).balanceOf(address(this));
         uint256 startingLoanBal = IERC20(mp.loanToken).balanceOf(address(this));

@@ -371,8 +371,8 @@ contract SaturnLiquidatorForkTest {
     function testChunkClampingWithProportionalFloorScaling() external {
         (uint128 shares,) = _createLiquidatablePosition(MARKET_SUSDAT_USDC, 40_000e6);
 
-        // Request 2x actual borrow shares WITH full 2x ($80k) slippage/profit thresholds!
-        // Contract clamps shares to live balance AND scales minUsdcOut/minLoanOut/minProfit by 50% -> succeeds!
+        // Request 2x actual borrow shares WITH full 2x ($80k) slippage thresholds and absolute $500 profit floor!
+        // Contract clamps shares to live balance, scales minUsdcOut/minLoanOut by 50%, and keeps minProfit unscaled.
         (, uint256 repaid, uint256 profit) = liquidator.liquidate(
             SaturnMorphoLiquidator.LiquidationParams({
                 marketId: MARKET_SUSDAT_USDC,
@@ -383,7 +383,7 @@ contract SaturnLiquidatorForkTest {
                 minUnderlyingOut: 0,
                 minUsdcOut: 80_000e6,  // Scales proportionally to 40_000e6
                 minLoanOut: 80_000e6,  // Scales proportionally to 40_000e6
-                minProfit: 1_000e6,    // Scales proportionally to 500e6
+                minProfit: 500e6,      // Unscaled absolute gas/profit floor
                 coinbasePaymentWei: 0,
                 maxUsdcForCoinbase: 0,
                 maxBlock: block.number,
