@@ -448,11 +448,6 @@ contract SaturnBackstopVault {
     function grossAssets() public view returns (uint256 total) {
         total = liquidUsdc() + _bal(USDAT) + _bal(USDT);
 
-        uint256 spotSusdat = trackedSpotSusdat;
-        if (spotSusdat != 0) {
-            total += IStakedUSDatVault(SUSDAT).previewRedeem(spotSusdat);
-        }
-
         uint256 ptLen = activePtPositions.length;
         for (uint256 i; i < ptLen; ++i) {
             HeldPtPosition storage pos = activePtPositions[i];
@@ -463,6 +458,7 @@ contract SaturnBackstopVault {
             }
         }
 
+        uint256 cancelledSusdat;
         uint256 len = activeTokenIds.length;
         for (uint256 i; i < len; ++i) {
             (uint256 shares, uint256 usdatOwed,,, IWithdrawalQueue.RequestStatus status) =
@@ -474,7 +470,19 @@ contract SaturnBackstopVault {
                     || status == IWithdrawalQueue.RequestStatus.InProgress
             ) {
                 total += usdatOwed != 0 ? usdatOwed : IStakedUSDatVault(SUSDAT).previewRedeem(shares);
+            } else if (status == IWithdrawalQueue.RequestStatus.Cancelled && shares != 0) {
+                cancelledSusdat += shares;
             }
+        }
+
+        uint256 spotSusdat = trackedSpotSusdat;
+        if (cancelledSusdat != 0) {
+            uint256 actualSusdat = _bal(SUSDAT);
+            uint256 uncounted = actualSusdat > spotSusdat ? actualSusdat - spotSusdat : 0;
+            spotSusdat += cancelledSusdat < uncounted ? cancelledSusdat : uncounted;
+        }
+        if (spotSusdat != 0) {
+            total += IStakedUSDatVault(SUSDAT).previewRedeem(spotSusdat);
         }
     }
 
@@ -761,7 +769,7 @@ contract SaturnBackstopVault {
                 revert PartialQueueChunkBelowMinimum(expectedNetUsdat, MIN_INSTANT_EXIT_CLAIM_USDAT);
             }
         }
-        if (!effectiveHoldPt && underlyingToken == USDAT) {
+        if (!effectiveHoldPt && underlyingToken == USDAT && expectedNetUsdat >= MIN_INSTANT_EXIT_CLAIM_USDAT) {
             lastUsdatArrivalTimestamp = block.timestamp;
         }
 
@@ -1026,10 +1034,15 @@ contract SaturnBackstopVault {
             }
             queuedTokenId = _queueOrBatchSusdat(underlyingReceived, expectedUsdat);
         } else {
+            if (ptAmount < bal && underlyingReceived < MIN_INSTANT_EXIT_CLAIM_USDAT) {
+                revert PartialQueueChunkBelowMinimum(underlyingReceived, MIN_INSTANT_EXIT_CLAIM_USDAT);
+            }
             if (!expired && underlyingReceived < oracleFloorUsd) {
                 revert InsufficientOutput(underlyingReceived, oracleFloorUsd);
             }
-            lastUsdatArrivalTimestamp = block.timestamp;
+            if (underlyingReceived >= MIN_INSTANT_EXIT_CLAIM_USDAT) {
+                lastUsdatArrivalTimestamp = block.timestamp;
+            }
         }
 
         if (_bal(pos.pt) == 0) {
@@ -1051,7 +1064,9 @@ contract SaturnBackstopVault {
 
         usdatClaimed = IWithdrawalQueue(WITHDRAWAL_QUEUE).claim(tokenId);
         _untrackNft(tokenId);
-        lastUsdatArrivalTimestamp = block.timestamp;
+        if (usdatClaimed >= MIN_INSTANT_EXIT_CLAIM_USDAT) {
+            lastUsdatArrivalTimestamp = block.timestamp;
+        }
 
         emit QueuedNftClaimed(tokenId, usdatClaimed);
     }

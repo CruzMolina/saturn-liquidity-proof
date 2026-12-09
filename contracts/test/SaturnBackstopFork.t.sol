@@ -1257,7 +1257,8 @@ contract SaturnBackstopForkTest {
         VM.expectPartialRevert(SaturnBackstopVault.PartialQueueChunkBelowMinimum.selector);
         backstop.settleHeldPt(PENDLE_SUSDAT_MKT, heldPtBal - 1, 0);
 
-        // 3. Cancelled NFT pruning: queue a legitimate NFT, mock Cancelled status, verify pruneInactiveNft frees slot
+        // 3. Cancelled NFT NAV continuity & pruning: queue a legitimate NFT, simulate operator cancellation returning
+        //    sUSDat shares to vault, verify 0-wei NAV drop BEFORE prune AND 0-wei NAV jump AFTER prune!
         uint128 usdtShares = _createLiquidatablePositionFor(address(0xBEEF99), MARKET_SUSDAT_USDT, 50_000e6);
         VM.startPrank(KEEPER);
         (,,,, uint256 tid) = backstop.liquidateToBackstop(
@@ -1279,14 +1280,49 @@ contract SaturnBackstopForkTest {
         VM.stopPrank();
         require(backstop.activeNftCount() == 1, "expected 1 active NFT");
 
+        (uint256 cancelledShares,,,,) = IWithdrawalQueue(WITHDRAWAL_QUEUE).requests(tid);
+        uint256 grossBeforeCancel = backstop.grossAssets();
+
+        // Simulate operator cancel: WithdrawalQueue returns sUSDat shares to vault and marks request Cancelled
+        VM.startPrank(SY_SUSDAT_DONOR);
+        IERC20(SUSDAT).transfer(address(backstop), cancelledShares);
+        VM.stopPrank();
         VM.mockCall(
             WITHDRAWAL_QUEUE,
             abi.encodeCall(IWithdrawalQueue.requests, (tid)),
-            abi.encode(uint256(0), uint256(0), block.timestamp, uint256(0), IWithdrawalQueue.RequestStatus.Cancelled)
+            abi.encode(cancelledShares, uint256(0), block.timestamp, uint256(0), IWithdrawalQueue.RequestStatus.Cancelled)
         );
+        // Zero transient NAV drop BEFORE pruneInactiveNft() is called
+        require(backstop.grossAssets() == grossBeforeCancel, "Cancelled NFT caused transient NAV drop before prune");
         backstop.pruneInactiveNft(tid);
         require(backstop.activeNftCount() == 0, "Cancelled NFT was not pruned");
+        // Zero unvested NAV jump AFTER pruneInactiveNft() transfers shares into trackedSpotSusdat
+        require(backstop.grossAssets() == grossBeforeCancel, "pruneInactiveNft caused NAV jump");
+        require(backstop.trackedSpotSusdat() == cancelledShares, "returned sUSDat not credited to trackedSpotSusdat");
         VM.clearMockedCalls();
+
+        // 3b. Partial dust PT-USDat drip (< $5k) MUST revert PartialQueueChunkBelowMinimum (blocks timer-reset griefing)
+        uint128 ptUsdShares = _createLiquidatablePositionFor(address(0xBEEF88), MARKET_PT_USDAT_USDC, 25_000e6);
+        VM.startPrank(KEEPER);
+        backstop.liquidateToBackstop(
+            SaturnBackstopVault.BackstopLiquidationParams({
+                marketId: MARKET_PT_USDAT_USDC,
+                borrower: address(0xBEEF88),
+                pendleMarket: PENDLE_USDAT_MKT,
+                seizedAssets: 0,
+                repaidShares: ptUsdShares,
+                maxUsdcToDeploy: 26_000e6,
+                minUnderlyingOut: 0,
+                minVaultProfitUsdc: 300e6,
+                keeperRewardUsdc: 0,
+                maxBlock: block.number,
+                keeper: address(0),
+                holdPtToMaturity: true
+            })
+        );
+        VM.stopPrank();
+        VM.expectPartialRevert(SaturnBackstopVault.PartialQueueChunkBelowMinimum.selector);
+        backstop.settleHeldPt(PENDLE_USDAT_MKT, 100e6, 0);
 
         // 4. USDat Curve depeg circuit-breaker: if USDat trades at $0.98 on Curve, buyQueuedNft MUST revert!
         VM.startPrank(SY_SUSDAT_DONOR);
