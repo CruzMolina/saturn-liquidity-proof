@@ -929,18 +929,26 @@
       document.getElementById("footer-disclaimer").textContent = meta.disclaimer;
     }
 
+    function updateZoomBtnLabel() {
+      const btn = document.getElementById("btn-zoom-exec");
+      if (!btn) return;
+      btn.classList.toggle("active", CHART_ZOOM_EXEC);
+      btn.textContent = CHART_ZOOM_EXEC
+        ? (ACTIVE_POOL === "susdat" ? "Zoom ≤$250k" : "Zoom ≤$350k")
+        : "Full Depth";
+    }
+
     function selectPool(pool) {
       ACTIVE_POOL = pool;
       document.getElementById("tab-susdat").classList.toggle("active", pool === "susdat");
       document.getElementById("tab-usdat").classList.toggle("active", pool === "usdat");
+      updateZoomBtnLabel();
       renderPoolView();
     }
 
     function toggleChartZoom() {
       CHART_ZOOM_EXEC = !CHART_ZOOM_EXEC;
-      const btn = document.getElementById("btn-zoom-exec");
-      btn.classList.toggle("active", CHART_ZOOM_EXEC);
-      btn.textContent = CHART_ZOOM_EXEC ? "Zoom ≤$250k" : "Full Depth";
+      updateZoomBtnLabel();
       renderPoolView();
     }
 
