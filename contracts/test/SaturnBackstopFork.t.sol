@@ -357,8 +357,16 @@ contract SaturnBackstopForkTest {
         // Replay Saturn operator processing the queued sWR NFT against vault cash buffer
         _processQueueTokenOnFork(tokenId);
 
-        // Permissionless claim of USDat
+        // Verify 0-wei grossAssets() continuity when claiming a Processed NFT during a simulated 0.80 USDat EMA depeg
+        VM.mockCall(
+            CURVE_USDAT_USDC,
+            abi.encodeWithSignature("price_oracle(uint256)", uint256(0)),
+            abi.encode(uint256(0.8e18))
+        );
+        uint256 grossPreClaimDepeg = backstop.grossAssets();
         uint256 usdatClaimed = backstop.claimProcessedNft(tokenId);
+        require(backstop.grossAssets() == grossPreClaimDepeg, "claimProcessedNft caused NAV step-down during USDat depeg");
+        VM.clearMockedCalls();
         require(usdatClaimed >= expectedUsdat - 10, "claimed USDat mismatch");
         require(backstop.activeNftCount() == 0, "NFT not untracked");
 

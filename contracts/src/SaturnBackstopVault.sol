@@ -465,24 +465,14 @@ contract SaturnBackstopVault {
     ///      (including depegged USDat/PT-USDat or 1-wei sUSDat) can never inflate NAV or brick weekend freezes.
     function grossAssets() public view returns (uint256 total) {
         total = liquidUsdc() + trackedUsdt;
-        uint256 usdatEma;
-        uint256 usdatHeld = trackedUsdat;
-        if (usdatHeld != 0) {
-            usdatEma = _usdatEma();
-            total += usdatEma < 1e18 ? (usdatHeld * usdatEma) / 1e18 : usdatHeld;
-        }
+        uint256 usdatTotal = trackedUsdat;
 
         uint256 ptLen = activePtPositions.length;
         for (uint256 i; i < ptLen; ++i) {
             HeldPtPosition storage pos = activePtPositions[i];
             uint256 ptBal = pos.trackedBal;
             if (ptBal == 0) continue;
-            uint256 val = (ptBal * IMorphoOraclePrice(pos.oracle).price()) / ORACLE_PRICE_SCALE;
-            if (pos.pendleMarket != PENDLE_SUSDAT_MKT) {
-                if (usdatEma == 0) usdatEma = _usdatEma();
-                if (usdatEma < 1e18) val = (val * usdatEma) / 1e18;
-            }
-            total += val;
+            usdatTotal += (ptBal * IMorphoOraclePrice(pos.oracle).price()) / ORACLE_PRICE_SCALE;
         }
 
         uint256 cancelledSusdat;
@@ -491,12 +481,12 @@ contract SaturnBackstopVault {
             (uint256 shares, uint256 usdatOwed,,, IWithdrawalQueue.RequestStatus status) =
                 IWithdrawalQueue(WITHDRAWAL_QUEUE).requests(activeTokenIds[i]);
             if (status == IWithdrawalQueue.RequestStatus.Processed) {
-                total += usdatOwed;
+                usdatTotal += usdatOwed;
             } else if (
                 status == IWithdrawalQueue.RequestStatus.Requested
                     || status == IWithdrawalQueue.RequestStatus.InProgress
             ) {
-                total += usdatOwed != 0 ? usdatOwed : IStakedUSDatVault(SUSDAT).previewRedeem(shares);
+                usdatTotal += usdatOwed != 0 ? usdatOwed : IStakedUSDatVault(SUSDAT).previewRedeem(shares);
             } else if (status == IWithdrawalQueue.RequestStatus.Cancelled && shares != 0) {
                 cancelledSusdat += shares;
             }
@@ -509,12 +499,17 @@ contract SaturnBackstopVault {
             spotSusdat += cancelledSusdat < uncounted ? cancelledSusdat : uncounted;
         }
         if (spotSusdat >= MIN_SPOT_QUEUE_SHARES) {
-            total += IStakedUSDatVault(SUSDAT).previewRedeem(spotSusdat);
+            usdatTotal += IStakedUSDatVault(SUSDAT).previewRedeem(spotSusdat);
         } else if (spotSusdat != 0) {
             // Sub-10-share (<$10) un-queueable dust gracefully degrades to $0 during weekend oracle freezes
             try IStakedUSDatVault(SUSDAT).previewRedeem(spotSusdat) returns (uint256 dustVal) {
-                total += dustVal;
+                usdatTotal += dustVal;
             } catch {}
+        }
+
+        if (usdatTotal != 0) {
+            uint256 ema = _usdatEma();
+            total += ema < 1e18 ? (usdatTotal * ema) / 1e18 : usdatTotal;
         }
     }
 
@@ -528,7 +523,11 @@ contract SaturnBackstopVault {
         (, int256 twapPrice,,,) = IChainlinkFeed(PENDLE_SUSDAT_TWAP_ORACLE).latestRoundData();
         if (twapPrice > 0) {
             uint256 twapVal = (ptBal * uint256(twapPrice)) / 1e18;
-            if (twapVal > oracleVal) uplift = twapVal - oracleVal;
+            if (twapVal > oracleVal) {
+                uplift = twapVal - oracleVal;
+                uint256 ema = _usdatEma();
+                if (ema < 1e18) uplift = (uplift * ema) / 1e18;
+            }
         }
     }
 
