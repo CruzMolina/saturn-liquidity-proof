@@ -1680,7 +1680,23 @@ contract SaturnBackstopForkTest {
         );
         VM.stopPrank();
         require(backstop.activePtCount() == 1, "PT_USDAT duplicated across two Morpho markets");
-        require(backstop.grossAssets() < 2_010_000e6, "PT_USDAT double-counted in grossAssets()");
+        uint256 grossWithPt = backstop.grossAssets();
+        require(grossWithPt < 2_010_000e6, "PT_USDAT double-counted in grossAssets()");
+
+        // 3. Direct PT-USDat donation while actively tracked causes 0-wei NAV inflation (trackedBal ignores donations),
+        //    and Curve USDat EMA depeg scales held PT-USDat NAV down proportionally!
+        VM.startPrank(MORPHO);
+        IERC20(PT_USDAT).transfer(address(backstop), 500_000e6);
+        VM.stopPrank();
+        require(backstop.grossAssets() == grossWithPt, "unsolicited PT-USDat donation inflated grossAssets()");
+
+        VM.mockCall(
+            CURVE_USDAT_USDC,
+            abi.encodeWithSignature("price_oracle(uint256)", uint256(0)),
+            abi.encode(uint256(0.8e18))
+        );
+        require(backstop.grossAssets() < grossWithPt - 9_000e6, "held PT-USDat NAV did not discount on USDat depeg");
+        VM.clearMockedCalls();
     }
 
     // ============ Exploit Regression #19 (HIGH-1, LOW-1 & LOW-5): USDat/USDT Donations Ignored, Liquidation Depeg Breaker, Aave Deposit Fallback & MaxUint Spec ============

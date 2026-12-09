@@ -5,7 +5,6 @@ import {
     IERC20,
     IMorpho,
     IPendleMarket,
-    IPendleSY,
     IPendleRouterV4,
     ICurveStablePool,
     ICurve3Pool,
@@ -299,8 +298,8 @@ contract SaturnBackstopVault {
         address pendleMarket;
         address pt;
         address yt;
-        address underlyingToken;
         address oracle;
+        uint256 trackedBal;
     }
 
     uint256[] private activeTokenIds;
@@ -462,24 +461,28 @@ contract SaturnBackstopVault {
     }
 
     /// @notice Gross mark-to-market NAV before subtracting unvested anti-JIT profit.
-    /// @dev Uses internal `trackedSpotSusdat` so unsolicited 1-wei sUSDat donations cannot trigger weekend
-    ///      `STRConPriceOracle.FeedDeviation()` reverts on an otherwise liquid vault.
+    /// @dev Uses internal tracked balances for sUSDat, USDat, USDT, and held PTs so unsolicited donations
+    ///      (including depegged USDat/PT-USDat or 1-wei sUSDat) can never inflate NAV or brick weekend freezes.
     function grossAssets() public view returns (uint256 total) {
         total = liquidUsdc() + trackedUsdt;
+        uint256 usdatEma;
         uint256 usdatHeld = trackedUsdat;
         if (usdatHeld != 0) {
-            uint256 ema = _usdatEma();
-            total += ema < 1e18 ? (usdatHeld * ema) / 1e18 : usdatHeld;
+            usdatEma = _usdatEma();
+            total += usdatEma < 1e18 ? (usdatHeld * usdatEma) / 1e18 : usdatHeld;
         }
 
         uint256 ptLen = activePtPositions.length;
         for (uint256 i; i < ptLen; ++i) {
             HeldPtPosition storage pos = activePtPositions[i];
-            uint256 ptBal = _bal(pos.pt);
-            if (ptBal != 0) {
-                uint256 oraclePrice = IMorphoOraclePrice(pos.oracle).price();
-                total += (ptBal * oraclePrice) / ORACLE_PRICE_SCALE;
+            uint256 ptBal = pos.trackedBal;
+            if (ptBal == 0) continue;
+            uint256 val = (ptBal * IMorphoOraclePrice(pos.oracle).price()) / ORACLE_PRICE_SCALE;
+            if (pos.pendleMarket != PENDLE_SUSDAT_MKT) {
+                if (usdatEma == 0) usdatEma = _usdatEma();
+                if (usdatEma < 1e18) val = (val * usdatEma) / 1e18;
             }
+            total += val;
         }
 
         uint256 cancelledSusdat;
@@ -515,22 +518,17 @@ contract SaturnBackstopVault {
         }
     }
 
-    /// @notice Deposit-side gross NAV: marks held PT-sUSDat at max(Morpho oracle, Pendle 900s TWAP) so post-liquidation
-    ///         depositors cannot dilute existing LPs' unrealized -5.5% ConstantOracle haircut pop before settlement.
-    function _depositGrossAssets() internal view returns (uint256 total) {
-        total = grossAssets();
-        uint256 ptLen = activePtPositions.length;
-        for (uint256 i; i < ptLen; ++i) {
-            HeldPtPosition storage pos = activePtPositions[i];
-            if (pos.underlyingToken != SUSDAT) continue;
-            uint256 ptBal = _bal(pos.pt);
-            if (ptBal == 0) continue;
-            uint256 oracleVal = (ptBal * IMorphoOraclePrice(pos.oracle).price()) / ORACLE_PRICE_SCALE;
-            (, int256 twapPrice,,,) = IChainlinkFeed(PENDLE_SUSDAT_TWAP_ORACLE).latestRoundData();
-            if (twapPrice > 0) {
-                uint256 twapVal = (ptBal * uint256(twapPrice)) / 1e18;
-                if (twapVal > oracleVal) total += (twapVal - oracleVal);
-            }
+    function _ptDepositUplift() internal view returns (uint256 uplift) {
+        uint256 idxPlusOne = activePtIndexPlusOne[PT_SUSDAT];
+        if (idxPlusOne == 0) return 0;
+        HeldPtPosition storage pos = activePtPositions[idxPlusOne - 1];
+        uint256 ptBal = pos.trackedBal;
+        if (ptBal == 0) return 0;
+        uint256 oracleVal = (ptBal * IMorphoOraclePrice(pos.oracle).price()) / ORACLE_PRICE_SCALE;
+        (, int256 twapPrice,,,) = IChainlinkFeed(PENDLE_SUSDAT_TWAP_ORACLE).latestRoundData();
+        if (twapPrice > 0) {
+            uint256 twapVal = (ptBal * uint256(twapPrice)) / 1e18;
+            if (twapVal > oracleVal) uplift = twapVal - oracleVal;
         }
     }
 
@@ -549,48 +547,44 @@ contract SaturnBackstopVault {
         return (shares * (totalAssets() + VIRTUAL_ASSETS)) / (totalSupply + VIRTUAL_SHARES);
     }
 
-    /// @notice Prices new deposits against `_depositGrossAssets()` (full gross NAV + PT-sUSDat TWAP uplift)
+    /// @notice Prices new deposits against `grossAssets() + _ptDepositUplift()` (full gross NAV + PT-sUSDat TWAP uplift)
     ///         so post-liquidation back-runners cannot dilute existing LPs' unvested profits or oracle haircut gains.
     function previewDeposit(uint256 assets) public view returns (uint256) {
-        return (assets * (totalSupply + VIRTUAL_SHARES)) / (_depositGrossAssets() + VIRTUAL_ASSETS);
+        return (assets * (totalSupply + VIRTUAL_SHARES)) / (grossAssets() + _ptDepositUplift() + VIRTUAL_ASSETS);
     }
 
     function previewRedeem(uint256 shares) external view returns (uint256) {
         return convertToAssets(shares);
     }
 
-    function _withdrawableUsdc() internal view returns (uint256) {
+    function _maxLiquidExit(address owner) internal view returns (uint256) {
+        uint256 lastDep = lastDepositTimestamp[owner];
+        if (lastDep != 0 && block.timestamp < lastDep + DEPOSIT_LOCK_PERIOD) return 0;
         uint256 idle = _bal(USDC);
         uint256 aBal = _bal(AAVE_ETH_USDC);
         uint256 poolCash = IERC20(USDC).balanceOf(AAVE_ETH_USDC);
-        return idle + (aBal < poolCash ? aBal : poolCash);
-    }
-
-    function _maxUnseasonedWithdraw(address owner, uint256 avail) internal view returns (uint256) {
-        uint256 lastDep = lastDepositTimestamp[owner];
+        uint256 avail = idle + (aBal < poolCash ? aBal : poolCash);
         if (lastDep == 0 || block.timestamp >= lastDep + PROFIT_VESTING_PERIOD) return avail;
         uint256 nav = grossAssets();
         uint256 liq = liquidUsdc();
         if (liq >= nav) return avail;
         uint256 illiquid = nav - liq;
-        // Require post-withdrawal utilization <= 50% (i.e. liqAfter >= illiquid) during 24h seasoning
         uint256 cap = liq > illiquid ? liq - illiquid : 0;
         return avail < cap ? avail : cap;
     }
 
     function maxWithdraw(address owner) public view returns (uint256) {
-        uint256 lastDep = lastDepositTimestamp[owner];
-        if (lastDep != 0 && block.timestamp < lastDep + DEPOSIT_LOCK_PERIOD) return 0;
+        uint256 avail = _maxLiquidExit(owner);
+        if (avail == 0) return 0;
         uint256 ownerAssets = convertToAssets(balanceOf[owner]);
-        uint256 avail = _maxUnseasonedWithdraw(owner, _withdrawableUsdc());
         return ownerAssets < avail ? ownerAssets : avail;
     }
 
     function maxRedeem(address owner) external view returns (uint256) {
-        uint256 lastDep = lastDepositTimestamp[owner];
-        if (lastDep != 0 && block.timestamp < lastDep + DEPOSIT_LOCK_PERIOD) return 0;
+        uint256 avail = _maxLiquidExit(owner);
+        if (avail == 0) return 0;
         uint256 ownerShares = balanceOf[owner];
-        uint256 maxByLiquidity = convertToShares(_maxUnseasonedWithdraw(owner, _withdrawableUsdc()));
+        uint256 maxByLiquidity = convertToShares(avail);
         return ownerShares < maxByLiquidity ? ownerShares : maxByLiquidity;
     }
 
@@ -747,9 +741,6 @@ contract SaturnBackstopVault {
         }
 
         IMorpho.MarketParams memory mp = IMorpho(MORPHO).idToMarketParams(params.marketId);
-        if (mp.loanToken != USDC && mp.loanToken != USDT && mp.loanToken != AUSD) {
-            revert UnsupportedLoanToken(mp.loanToken);
-        }
 
         address underlyingToken;
         address pendleYt;
@@ -903,7 +894,7 @@ contract SaturnBackstopVault {
         uint256 tokenId;
         if (cbHoldPt != 0) {
             uint256 seizedPt = _bal(collat) - startBal;
-            _trackPtPosition(pMkt, collat, cbPendleYt, under, cbOracle);
+            _trackPtPosition(pMkt, collat, cbPendleYt, cbOracle, seizedPt);
             expectedUsdat = (seizedPt * IMorphoOraclePrice(cbOracle).price()) / ORACLE_PRICE_SCALE;
         } else {
             uint256 underlyingAmount;
@@ -1081,22 +1072,32 @@ contract SaturnBackstopVault {
         uint256 idxPlusOne = activePtIndexPlusOne[ptToken];
         if (idxPlusOne == 0) revert PtNotTracked(pendleMarket);
 
-        HeldPtPosition memory pos = activePtPositions[idxPlusOne - 1];
-        uint256 bal = _bal(pos.pt);
+        HeldPtPosition storage pos = activePtPositions[idxPlusOne - 1];
+        uint256 bal = pos.trackedBal;
         if (ptAmount == type(uint256).max) ptAmount = bal;
         if (ptAmount == 0) revert InvalidAmount();
         if (ptAmount > bal) revert InsufficientBalance();
         uint256 rem = bal - ptAmount;
         if (rem != 0 && rem < MIN_PT_REMAINDER) revert PartialQueueChunkBelowMinimum(rem, MIN_PT_REMAINDER);
 
-        bool expired = IPendleMarket(pos.pendleMarket).isExpired();
-        uint256 oracleFloorUsd = expired ? 0 : (ptAmount * IMorphoOraclePrice(pos.oracle).price()) / ORACLE_PRICE_SCALE;
+        bool isSus = pos.pendleMarket == PENDLE_SUSDAT_MKT;
+        address underTok = isSus ? SUSDAT : USDAT;
+        address posPt = pos.pt;
+        address posYt = pos.yt;
+        address posOracle = pos.oracle;
+        bool expired = IPendleMarket(pendleMarket).isExpired();
+        uint256 oracleFloorUsd = expired ? 0 : (ptAmount * IMorphoOraclePrice(posOracle).price()) / ORACLE_PRICE_SCALE;
         uint256 grossBefore = grossAssets();
 
-        underlyingReceived =
-            _unwindPtViaPendle(pos.pendleMarket, pos.pt, pos.yt, pos.underlyingToken, ptAmount, minUnderlyingOut);
+        pos.trackedBal = rem;
+        if (rem == 0) {
+            _untrackPtPosition(posPt);
+        }
 
-        if (pos.underlyingToken == SUSDAT) {
+        underlyingReceived =
+            _unwindPtViaPendle(pendleMarket, posPt, posYt, underTok, ptAmount, minUnderlyingOut);
+
+        if (isSus) {
             uint256 expectedUsdat = IStakedUSDatVault(SUSDAT).previewRedeem(underlyingReceived);
             if (!expired) {
                 uint256 twapFloor = _ptSusdatTwapFloor(ptAmount);
@@ -1121,17 +1122,13 @@ contract SaturnBackstopVault {
             }
         }
 
-        if (_bal(pos.pt) == 0) {
-            _untrackPtPosition(pos.pt);
-        }
-
         // Vest any oracle-to-par / post-maturity gain linearly over 24h (mirrors liquidateToBackstop anti-JIT guard)
         uint256 grossAfter = grossAssets();
         if (grossAfter > grossBefore) {
             _addVestingProfit(grossAfter - grossBefore);
         }
 
-        emit HeldPtSettled(pendleMarket, ptAmount, pos.underlyingToken, underlyingReceived, queuedTokenId);
+        emit HeldPtSettled(pendleMarket, ptAmount, underTok, underlyingReceived, queuedTokenId);
     }
 
     /// @notice Claims USDat for any tracked sWR NFT once Saturn's operator has processed it.
@@ -1383,17 +1380,21 @@ contract SaturnBackstopVault {
         address pendleMarket,
         address pt,
         address yt,
-        address underlyingToken,
-        address oracle
+        address oracle,
+        uint256 addedBal
     ) internal {
-        if (activePtIndexPlusOne[pt] != 0) return;
+        uint256 idxPlusOne = activePtIndexPlusOne[pt];
+        if (idxPlusOne != 0) {
+            activePtPositions[idxPlusOne - 1].trackedBal += addedBal;
+            return;
+        }
         activePtPositions.push(
             HeldPtPosition({
                 pendleMarket: pendleMarket,
                 pt: pt,
                 yt: yt,
-                underlyingToken: underlyingToken,
-                oracle: oracle
+                oracle: oracle,
+                trackedBal: addedBal
             })
         );
         activePtIndexPlusOne[pt] = activePtPositions.length;
