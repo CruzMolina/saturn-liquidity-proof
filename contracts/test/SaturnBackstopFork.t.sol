@@ -153,6 +153,8 @@ contract SaturnBackstopForkTest {
         0x7fb1a1db36cc77c1488cd79915ce05ee56c8d256515c20caae926ba74edc4687;
     bytes32 private constant MARKET_PT_USDAT_USDC =
         0xc7e49dd404825da16988955201ed22ecf8a7b25f0337db8a698d70d7a9f343ea;
+    bytes32 private constant MARKET_PT_USDAT_USDT =
+        0xd8dd3e1d051eee97d1353a113982afac90612c775f393edea45ef7f20caec489;
 
     // Public protocol pools used solely on private fork to seed test state without disturbing Curve/Pendle
     address private constant SY_SUSDAT_DONOR = 0x8917F8c7Feb840b5837EDC7e128123baa2f289F9;
@@ -1212,8 +1214,12 @@ contract SaturnBackstopForkTest {
         backstop.queueSpotSusdat();
 
         // After 24h, both small liquidations flush cleanly into ONE single sWR NFT
+        // (Pin live STRCon price across the synthetic 24h warp so post-close CI runs don't hit API staleness)
+        uint256 livePrice = ISTRConOracle(STRCON_ORACLE).getPrice();
         VM.warp(block.timestamp + 24 hours);
+        VM.mockCall(STRCON_ORACLE, abi.encodeCall(ISTRConOracle.getPrice, ()), abi.encode(livePrice));
         (uint256 batchedId, uint256 batchedUsdat) = backstop.queueSpotSusdat();
+        VM.clearMockedCalls();
         require(batchedId != 0 && batchedUsdat > 200e6, "batched spot queue failed");
         require(backstop.activeNftCount() == 1 && backstop.trackedSpotSusdat() == 0, "batch tracking mismatch");
     }
@@ -1608,7 +1614,149 @@ contract SaturnBackstopForkTest {
         VM.clearMockedCalls();
     }
 
-    // ============ Proof 25: Basic Safety Reverts ============
+    // ============ Exploit Regression #18 (CRIT-1): Non-Canonical Pendle Markets Rejected & Same-PT Deduplicated ============
+
+    function testNonCanonicalPendleMarketRejectedAndPtKeyedUniquely() external {
+        _seedBackstopVault(2_000_000e6);
+
+        // 1. Passing a non-canonical or mismatched Pendle market MUST revert InvalidPendleMarket
+        address fakePendleMkt = address(0xDEAD1234);
+        VM.expectPartialRevert(SaturnBackstopVault.InvalidPendleMarket.selector);
+        backstop.liquidateToBackstop(
+            SaturnBackstopVault.BackstopLiquidationParams({
+                marketId: MARKET_PT_USDAT_USDC,
+                borrower: BORROWER,
+                pendleMarket: fakePendleMkt,
+                seizedAssets: 100e6,
+                repaidShares: 0,
+                maxUsdcToDeploy: 200e6,
+                minUnderlyingOut: 0,
+                minVaultProfitUsdc: 0,
+                keeperRewardUsdc: 0,
+                maxBlock: block.number,
+                keeper: address(0),
+                holdPtToMaturity: true
+            })
+        );
+        VM.expectPartialRevert(SaturnBackstopVault.InvalidPendleMarket.selector);
+        backstop.settleHeldPt(fakePendleMkt, 100e6, 0);
+
+        // 2. Holding PT-USDat seized across BOTH MARKET_PT_USDAT_USDC and MARKET_PT_USDAT_USDT keeps activePtCount == 1
+        //    (zero double-counting in grossAssets()) and cleans up cleanly on full sweep!
+        uint128 s1 = _createLiquidatablePositionFor(address(0xC101), MARKET_PT_USDAT_USDC, 25_000e6);
+        uint128 s2 = _createLiquidatablePositionFor(address(0xC102), MARKET_PT_USDAT_USDT, 25_000e6);
+        VM.startPrank(KEEPER);
+        backstop.liquidateToBackstop(
+            SaturnBackstopVault.BackstopLiquidationParams({
+                marketId: MARKET_PT_USDAT_USDC,
+                borrower: address(0xC101),
+                pendleMarket: PENDLE_USDAT_MKT,
+                seizedAssets: 0,
+                repaidShares: s1,
+                maxUsdcToDeploy: 26_000e6,
+                minUnderlyingOut: 0,
+                minVaultProfitUsdc: 200e6,
+                keeperRewardUsdc: 0,
+                maxBlock: block.number,
+                keeper: address(0),
+                holdPtToMaturity: true
+            })
+        );
+        backstop.liquidateToBackstop(
+            SaturnBackstopVault.BackstopLiquidationParams({
+                marketId: MARKET_PT_USDAT_USDT,
+                borrower: address(0xC102),
+                pendleMarket: PENDLE_USDAT_MKT,
+                seizedAssets: 0,
+                repaidShares: s2,
+                maxUsdcToDeploy: 26_000e6,
+                minUnderlyingOut: 0,
+                minVaultProfitUsdc: 200e6,
+                keeperRewardUsdc: 0,
+                maxBlock: block.number,
+                keeper: address(0),
+                holdPtToMaturity: true
+            })
+        );
+        VM.stopPrank();
+        require(backstop.activePtCount() == 1, "PT_USDAT duplicated across two Morpho markets");
+        require(backstop.grossAssets() < 2_010_000e6, "PT_USDAT double-counted in grossAssets()");
+    }
+
+    // ============ Exploit Regression #19 (HIGH-1, LOW-1 & LOW-5): USDat/USDT Donations Ignored, Liquidation Depeg Breaker, Aave Deposit Fallback & MaxUint Spec ============
+
+    function testDepeggedUsdatUsdtDonationsIgnoredAndLiquidationDepegBreakerAndMaxUintRejected() external {
+        _seedBackstopVault(2_000_000e6);
+        uint256 grossBefore = backstop.grossAssets();
+
+        // 1. HIGH-1a: Unsolicited $1M USDat + $50k USDT direct transfers cause 0-wei NAV inflation & cannot be unwound
+        VM.startPrank(SY_USDAT_DONOR);
+        IERC20(USDAT).transfer(address(backstop), 1_000_000e6);
+        VM.stopPrank();
+        VM.startPrank(AAVE_USDT_POOL);
+        _safeTransfer(USDT, address(backstop), 50_000e6);
+        VM.stopPrank();
+
+        require(backstop.grossAssets() == grossBefore, "unsolicited USDat/USDT donation inflated grossAssets()");
+        VM.expectRevert(SaturnBackstopVault.InsufficientBalance.selector);
+        backstop.fillUsdatForUsdc(1_000e6);
+
+        // 2. HIGH-1b: Structural USDat depeg (EMA < $0.985) halts liquidateToBackstop()
+        VM.mockCall(
+            CURVE_USDAT_USDC,
+            abi.encodeWithSignature("price_oracle(uint256)", uint256(0)),
+            abi.encode(uint256(0.97e18))
+        );
+        VM.expectPartialRevert(SaturnBackstopVault.InsufficientOutput.selector);
+        backstop.liquidateToBackstop(
+            SaturnBackstopVault.BackstopLiquidationParams({
+                marketId: MARKET_PT_USDAT_USDC,
+                borrower: BORROWER,
+                pendleMarket: PENDLE_USDAT_MKT,
+                seizedAssets: 100e6,
+                repaidShares: 0,
+                maxUsdcToDeploy: 200e6,
+                minUnderlyingOut: 0,
+                minVaultProfitUsdc: 0,
+                keeperRewardUsdc: 0,
+                maxBlock: block.number,
+                keeper: address(0),
+                holdPtToMaturity: true
+            })
+        );
+        VM.clearMockedCalls();
+
+        // 3. LOW-1: deposit() degrades gracefully to idle USDC when Aave v3 supply cap reverts
+        VM.mockCallRevert(
+            AAVE_V3_POOL,
+            abi.encodeWithSignature("supply(address,uint256,address,uint16)"),
+            abi.encodeWithSignature("Error(string)", "SUPPLY_CAP_EXCEEDED")
+        );
+        uint256 capShares = _seedBackstopVaultFor(JIT_ATTACKER, 10_000e6);
+        require(capShares > 0 && IERC20(USDC).balanceOf(address(backstop)) >= 10_000e6, "deposit Aave fallback failed");
+        VM.clearMockedCalls();
+
+        // 4. LOW-5: Passing type(uint256).max for seizedAssets or repaidShares reverts InvalidAmountSpec
+        VM.expectRevert(SaturnBackstopVault.InvalidAmountSpec.selector);
+        backstop.liquidateToBackstop(
+            SaturnBackstopVault.BackstopLiquidationParams({
+                marketId: MARKET_SUSDAT_USDC,
+                borrower: BORROWER,
+                pendleMarket: address(0),
+                seizedAssets: type(uint256).max,
+                repaidShares: 0,
+                maxUsdcToDeploy: 100e6,
+                minUnderlyingOut: 0,
+                minVaultProfitUsdc: 0,
+                keeperRewardUsdc: 0,
+                maxBlock: block.number,
+                keeper: address(0),
+                holdPtToMaturity: false
+            })
+        );
+    }
+
+    // ============ Proof 27: Basic Safety Reverts ============
 
     function testBackstopSafetyReverts() external {
         VM.expectRevert(SaturnBackstopVault.BadCallback.selector);

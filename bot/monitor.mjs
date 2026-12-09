@@ -91,11 +91,11 @@ async function runOnce() {
 
     const targets = atRiskByMarket.get(m.marketId.toLowerCase()) || [];
     for (const t of targets.slice(0, 3)) {
-      const recChunkUsd = m.maxSingleTxClearUsd
-        ? Math.min(t.borrowUsd, m.maxSingleTxClearUsd)
-        : t.borrowUsd;
+      const capUsd = m.optimalProfitChunkUsd || m.maxSingleTxClearUsd;
+      const recChunkUsd = capUsd ? Math.min(t.borrowUsd, capUsd) : t.borrowUsd;
+      const chunkKind = m.optimalProfitChunkUsd ? "optProfitChunk" : "max1TxChunk";
       console.log(
-        `      ↳ borrower=${t.borrower} | HF=${t.healthFactor.toFixed(4)} | debt=$${Math.round(t.borrowUsd).toLocaleString()} | borrowShares=${t.borrowShares} | rec1TxChunk≈$${Math.round(recChunkUsd).toLocaleString()}`
+        `      ↳ borrower=${t.borrower} | HF=${t.healthFactor.toFixed(4)} | debt=$${Math.round(t.borrowUsd).toLocaleString()} | borrowShares=${t.borrowShares} | ${chunkKind}≈$${Math.round(recChunkUsd).toLocaleString()}`
       );
     }
   }

@@ -263,6 +263,7 @@ contract SaturnMorphoLiquidator {
 
     // ============ Execution Guard ============
 
+    uint256 private transient locked;
     bytes32 private transient expectedCallbackHash;
 
     struct LiquidationParams {
@@ -307,14 +308,18 @@ contract SaturnMorphoLiquidator {
         external
         returns (uint256 seizedCollateral, uint256 repaidAssets, uint256 profit)
     {
-        if (expectedCallbackHash != bytes32(0)) revert ActiveExecution();
+        if (locked != 0 || expectedCallbackHash != bytes32(0)) revert ActiveExecution();
+        locked = 1;
         if (params.recipient == address(0) || params.recipient == address(this)) {
             revert InvalidRecipient();
         }
         if (params.maxBlock != 0 && block.number > params.maxBlock) {
             revert BlockExpired(block.number, params.maxBlock);
         }
-        if ((params.seizedAssets == 0) == (params.repaidShares == 0)) {
+        if (
+            (params.seizedAssets == 0) == (params.repaidShares == 0)
+                || params.seizedAssets == type(uint256).max || params.repaidShares == type(uint256).max
+        ) {
             revert InvalidAmountSpec();
         }
 
@@ -419,6 +424,7 @@ contract SaturnMorphoLiquidator {
             params.coinbasePaymentWei,
             profit
         );
+        locked = 0;
     }
 
     /// @notice Morpho Blue liquidation callback. Converts seized sUSDat / PT-sUSDat / PT-USDat into loanToken.

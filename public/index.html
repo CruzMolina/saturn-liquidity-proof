@@ -326,12 +326,12 @@
         <div class="section-head">
           <div>
             <h2>2. Executable Secondary Exit Curves (On-Chain eth_call)</h2>
-            <div class="hint">Real Curve <code>get_dy</code> slippage vs vault NAV (*excludes <code>sUSDat/USDC</code>'s -5.5% <code>ConstantOracle</code> haircut — see Section 1 for oracle-adjusted 1-tx ceilings)</div>
+            <div class="hint">Real Curve <code>get_dy</code> slippage vs vault NAV (cyan line &amp; col 5 apply <code>sUSDat/USDC</code>'s -5.5% <code>ConstantOracle</code> haircut; $10k row reflects pool spot discount vs NAV)</div>
           </div>
           <div style="display:flex; gap:6px; flex-wrap:wrap;">
             <button class="btn active" id="tab-susdat" onclick="selectPool('susdat')">sUSDat/USDC</button>
             <button class="btn" id="tab-usdat" onclick="selectPool('usdat')">USDat/USDC</button>
-            <button class="btn active" id="btn-zoom-exec" onclick="toggleChartZoom()" title="Toggle between executable zone and full $1M depth curve">Zoom ≤$250k</button>
+            <button class="btn active" id="btn-zoom-exec" onclick="toggleChartZoom()" title="Toggle between executable zone and full $1M depth curve">Zoom ≤$500k</button>
           </div>
         </div>
         <div class="chart-box" id="slippage-chart"></div>
@@ -441,7 +441,7 @@
       <div class="section-head">
         <div>
           <h2>5. Realistic Looping &amp; Carry Simulator (Enforces Idle Caps, IRM Kink, Oracle Haircut &amp; Exit Slippage)</h2>
-          <div class="hint">Models post-trade AdaptiveCurveIRM borrow rate spikes, oracle-vs-spot haircuts, and instant Curve vs. queued/maturity exits (excludes Pendle AMM leg on PT)</div>
+          <div class="hint">Models post-trade AdaptiveCurveIRM borrow spikes, oracle-vs-spot haircuts, and Curve vs. Queue/Maturity exits (uses 15bp placeholder PT entry friction; live Pendle AMM impact scales higher on large clips)</div>
         </div>
         <div style="display:flex; gap:6px; flex-wrap:wrap;">
           <button class="btn active" id="sim-exit-curve" onclick="setSimExitMode('curve')">Instant Curve Exit</button>
@@ -507,12 +507,12 @@
     <div class="section card" style="padding:14px 18px;">
       <div style="display:flex; flex-wrap:wrap; justify-content:space-between; align-items:center; gap:10px;">
         <div>
-          <strong style="font-size:13px;">Open-Source Reference Contracts (Undeployed · Unaudited · 40/40 Live Mainnet Fork-Tested)</strong>
+          <strong style="font-size:13px;">Open-Source Reference Contracts (Undeployed · Unaudited · 42/42 Live Mainnet Fork-Tested)</strong>
           <div style="font-size:11.5px; color:var(--muted); margin-top:2px;">Reference Solidity architectures verified via Foundry mainnet fork CI — not live deployed TVL.</div>
         </div>
         <div style="display:flex; gap:6px; flex-wrap:wrap;">
           <a class="badge neutral" href="https://github.com/CruzMolina/saturn-liquidity-proof/blob/main/contracts/src/SaturnMorphoLiquidator.sol" target="_blank" rel="noopener noreferrer">SaturnMorphoLiquidator.sol (15/15 Fork) ↗</a>
-          <a class="badge neutral" href="https://github.com/CruzMolina/saturn-liquidity-proof/blob/main/contracts/src/SaturnBackstopVault.sol" target="_blank" rel="noopener noreferrer">SaturnBackstopVault.sol (25/25 Fork) ↗</a>
+          <a class="badge neutral" href="https://github.com/CruzMolina/saturn-liquidity-proof/blob/main/contracts/src/SaturnBackstopVault.sol" target="_blank" rel="noopener noreferrer">SaturnBackstopVault.sol (27/27 Fork) ↗</a>
         </div>
       </div>
     </div>
@@ -684,7 +684,7 @@
       spreadEl.style.color =
         preKinkUsd !== null && preKinkUsd < 100000 ? "var(--amber)" : "var(--green)";
       document.getElementById("kpi-spread-sub").textContent =
-        `${preKinkUsd !== null ? "Only " + fmtUsd(preKinkUsd) + " pre-kink" : "Morpho USDC"} · Pendle ${summary.pendleSusdatImpliedApyPct ?? "—"}%`;
+        `${preKinkUsd === null ? "Morpho USDC" : preKinkUsd < 1000 ? "CAPPED (90% kink)" : fmtUsd(preKinkUsd) + " pre-kink"} · Pendle ${summary.pendleSusdatImpliedApyPct ?? "—"}%`;
 
       // Morpho Primary Matrix (grouped by underlying collateral risk: STRCon credit vs 1:1 PYUSDx PT-USDat)
       const primaryMarkets = morphoMarkets.filter((m) => m.primary !== false && m.borrowUsd >= 5000);
@@ -730,6 +730,24 @@
         const morphoUrl = `https://app.morpho.org/ethereum/market/${m.marketId}`;
         const oracleUrl = `https://etherscan.io/address/${m.oracleAddress}`;
 
+        const effSub =
+          m.oracleVsNavPct !== null && m.oracleVsNavPct < -1
+            ? (() => {
+                const ratio = 1 + m.oracleVsNavPct / 100;
+                const effLltv = (m.lltvPct * ratio).toFixed(1);
+                const effBonus = Math.round(((1 + m.liquidationBonusBps / 10000) / ratio - 1) * 10000);
+                return `<div style="font-size:10.5px;color:var(--cyan);">eff ${effLltv}% / +${effBonus}bp vs NAV</div>`;
+              })()
+            : "";
+        const largestHfSub =
+          m.largestBorrowerHf !== null && m.largestBorrowerHf !== undefined
+            ? `<div style="font-size:10.5px;color:var(--dim);">HF ${m.largestBorrowerHf.toFixed(3)}</div>`
+            : "";
+        const optChunkSub =
+          m.optimalProfitChunkUsd
+            ? `<div style="font-size:10.5px;color:var(--dim);" title="Profit-maximizing 1-tx chunk vs breakeven ceiling">opt ${fmtUsd(m.optimalProfitChunkUsd)}</div>`
+            : "";
+
         return `
           <tr>
             <td>
@@ -737,7 +755,7 @@
               <div style="font-size:11px;color:var(--dim);font-family:var(--mono);"><a href="${oracleUrl}" target="_blank" rel="noopener noreferrer">oracle ${m.oracleAddress.slice(0, 8)}…</a>${m.daysToExpiry !== null ? ` · exp ${m.daysToExpiry}d` : ""}</div>
             </td>
             <td class="num">${m.oraclePriceUsd ? "$" + m.oraclePriceUsd.toFixed(4) : "—"}${oracleHaircut}</td>
-            <td class="num">${m.lltvPct}% <span style="color:var(--dim);">/ ${m.liquidationBonusBps}bp</span></td>
+            <td class="num">${m.lltvPct}% <span style="color:var(--dim);">/ ${m.liquidationBonusBps}bp</span>${effSub}</td>
             <td class="num">${fmtUsd(m.supplyUsd)} <span style="color:var(--dim);">/</span> ${fmtUsd(m.borrowUsd)}</td>
             <td class="num">
               <div class="util-wrap">
@@ -746,8 +764,8 @@
               </div>
             </td>
             <td class="num">${m.borrowerCount ?? "—"} <span style="color:var(--dim);">/</span> <span style="${hfColor}">${hfText}</span></td>
-            <td class="num">${fmtUsd(m.largestBorrowerUsd)}</td>
-            <td class="num" style="font-weight:600;">${m.maxSingleTxClearUsd ? fmtUsd(m.maxSingleTxClearUsd) : "—"}</td>
+            <td class="num">${fmtUsd(m.largestBorrowerUsd)}${largestHfSub}</td>
+            <td class="num" style="font-weight:600;">${m.maxSingleTxClearUsd ? fmtUsd(m.maxSingleTxClearUsd) : "—"}${optChunkSub}</td>
             <td class="num">${chunkCell}</td>
             <td>${statusBadge}</td>
           </tr>`;
@@ -992,7 +1010,7 @@
       if (!btn) return;
       btn.classList.toggle("active", CHART_ZOOM_EXEC);
       btn.textContent = CHART_ZOOM_EXEC
-        ? (ACTIVE_POOL === "susdat" ? "Zoom ≤$250k" : "Zoom ≤$350k")
+        ? (ACTIVE_POOL === "susdat" ? "Zoom ≤$500k" : "Zoom ≤$350k")
         : "Full Depth";
     }
 
@@ -1023,7 +1041,7 @@
       const isSus = ACTIVE_POOL === "susdat";
       const allQuotes = isSus ? SNAP.pools.curveSusdatUsdc.quotes : SNAP.pools.curveUsdatUsdc.quotes;
       const chartQuotes = CHART_ZOOM_EXEC
-        ? allQuotes.filter((q) => q.notionalUsd <= (isSus ? 250000 : 350000))
+        ? allQuotes.filter((q) => q.notionalUsd <= (isSus ? 500000 : 350000))
         : allQuotes;
       const quotes = chartQuotes.length >= 2 ? chartQuotes : allQuotes;
 
@@ -1320,10 +1338,12 @@
           ? `${Math.round(breakevenDays)}d`
           : "Never";
       beEl.style.color = exceedsCurveUsdc || pastExpiry || !Number.isFinite(breakevenDays) ? "var(--red)" : "var(--text)";
+      const qFeeBps = SNAP.vault.redemptionFeeBps ?? 10;
+      const qFeeTag = SNAP.vault.marketMode === "Elevated" ? `${qFeeBps}bp off-hrs (10bp mkt)` : `${qFeeBps}bp queue`;
       document.getElementById("sim-fee-note").textContent = exceedsCurveUsdc
         ? `Exceeds ${fmtUsd(exitCurvePool.usdcBalance)} Curve USDC depth`
         : isQueueExit
-          ? `${Math.round(roundTripBps)}bp (${isSusUnderlying ? (SNAP.vault.redemptionFeeBps ?? 10) + "bp queue + " : "1:1 USDat + "}${usdatToUsdcExitBps.toFixed(0)}bp ${isQueueKyb ? "KYB solver" : "Curve USDat→USDC"})${m.daysToExpiry !== null ? ` · Exp ${m.daysToExpiry}d` : ""}`
+          ? `${Math.round(roundTripBps)}bp (${isSusUnderlying ? qFeeTag + " + " : "1:1 USDat + "}${usdatToUsdcExitBps.toFixed(0)}bp ${isQueueKyb ? "KYB solver" : "Curve USDat→USDC"})${m.daysToExpiry !== null ? ` · Exp ${m.daysToExpiry}d` : ""}`
           : `${Math.round(roundTripBps)}bp (${Math.round(exitSlipBps)}bp live Curve)${m.daysToExpiry !== null ? ` · Exp ${m.daysToExpiry}d` : ""}`;
     }
 

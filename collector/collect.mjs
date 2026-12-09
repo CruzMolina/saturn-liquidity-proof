@@ -516,6 +516,32 @@ async function findMaxSusdatCurveLiquidationUsd(rpc, oraclePriceRaw, lltvFloat, 
   return best;
 }
 
+async function findOptimalSusdatProfitChunkUsd(rpc, oraclePriceRaw, lltvFloat, loanSymbol, maxClearUsd, blockTag) {
+  if (!maxClearUsd || maxClearUsd < 2000) return { optimalChunkUsd: maxClearUsd || 0, maxProfitUsd: 0 };
+  let a = 1000;
+  let b = maxClearUsd;
+  const evalProfit = async (usd) => {
+    const seized = calcSeizedBaseUnits(usd, oraclePriceRaw, lltvFloat);
+    const q = await quoteSusdatSharesOut(rpc, seized, loanSymbol, blockTag);
+    return q.ok ? q.loanOut - usd : -1e9;
+  };
+  let bestUsd = Math.round(maxClearUsd * 0.5);
+  let bestProfit = await evalProfit(bestUsd);
+  for (let i = 0; i < 6; i++) {
+    const m1 = Math.round(a + (b - a) / 3);
+    const m2 = Math.round(b - (b - a) / 3);
+    const [p1, p2] = await Promise.all([evalProfit(m1), evalProfit(m2)]);
+    if (p1 > bestProfit) { bestProfit = p1; bestUsd = m1; }
+    if (p2 > bestProfit) { bestProfit = p2; bestUsd = m2; }
+    if (p1 < p2) a = m1;
+    else b = m2;
+  }
+  return {
+    optimalChunkUsd: bestUsd,
+    maxProfitUsd: Number(Math.max(0, bestProfit).toFixed(2)),
+  };
+}
+
 // End-to-end Pendle PT -> underlying (sUSDat or USDat) -> Curve -> loanToken quote
 async function quotePtEndToEnd(rpc, cfg, ptRawBigInt, blockTag) {
   const dead = "0x000000000000000000000000000000000000dEaD";
@@ -832,6 +858,19 @@ async function collectMorpho(rpc, sharePriceUsd, blockTag, blockTimestamp) {
 
     const bonusBps = Number(morphoLiquidationBonusBps(cfg.lltv).toFixed(1));
     const largestBorrowUsd = posList.length > 0 ? posList[0].borrowUsd : oc.borrowUsd;
+    const largestBorrowerHf = posList.length > 0 ? posList[0].healthFactor : null;
+    const hfBuckets = { lt105Usd: 0, b105to110Usd: 0, b110to120Usd: 0, gt120Usd: 0 };
+    for (const p of posList) {
+      if (p.healthFactor === null) continue;
+      if (p.healthFactor < 1.05) hfBuckets.lt105Usd += p.borrowUsd;
+      else if (p.healthFactor < 1.1) hfBuckets.b105to110Usd += p.borrowUsd;
+      else if (p.healthFactor < 1.2) hfBuckets.b110to120Usd += p.borrowUsd;
+      else hfBuckets.gt120Usd += p.borrowUsd;
+    }
+    hfBuckets.lt105Usd = Number(hfBuckets.lt105Usd.toFixed(2));
+    hfBuckets.b105to110Usd = Number(hfBuckets.b105to110Usd.toFixed(2));
+    hfBuckets.b110to120Usd = Number(hfBuckets.b110to120Usd.toFixed(2));
+    hfBuckets.gt120Usd = Number(hfBuckets.gt120Usd.toFixed(2));
     const minHealthFactor = posList.reduce((acc, p) => {
       if (p.healthFactor === null) return acc;
       return acc === null ? p.healthFactor : Math.min(acc, p.healthFactor);
@@ -850,6 +889,8 @@ async function collectMorpho(rpc, sharePriceUsd, blockTag, blockTimestamp) {
 
     let liquidationCheck = null;
     let maxSingleTxClearUsd = null;
+    let optimalProfitChunkUsd = null;
+    let optimalChunkProfitUsd = null;
 
     if (cfg.collateralKind === "sUSDat") {
       if (!oc.oracleLive || !oc.oraclePriceRaw) {
@@ -872,6 +913,16 @@ async function collectMorpho(rpc, sharePriceUsd, blockTag, blockTimestamp) {
           cfg.loanSymbol,
           blockTag
         );
+        const opt = await findOptimalSusdatProfitChunkUsd(
+          rpc,
+          oc.oraclePriceRaw,
+          cfg.lltv,
+          cfg.loanSymbol,
+          maxSingleTxClearUsd,
+          blockTag
+        );
+        optimalProfitChunkUsd = opt.optimalChunkUsd;
+        optimalChunkProfitUsd = opt.maxProfitUsd;
         const seizedBigInt = calcSeizedBaseUnits(largestBorrowUsd, oc.oraclePriceRaw, cfg.lltv);
         const q = await quoteSusdatSharesOut(rpc, seizedBigInt, cfg.loanSymbol, blockTag);
         const profitUsd = q.loanOut - largestBorrowUsd;
@@ -954,9 +1005,13 @@ async function collectMorpho(rpc, sharePriceUsd, blockTag, blockTimestamp) {
         (gm?.state?.borrowApy !== undefined ? Number((gm.state.borrowApy * 100).toFixed(2)) : null),
       borrowerCount: posList.length || null,
       largestBorrowerUsd: Number(largestBorrowUsd.toFixed(2)),
+      largestBorrowerHf,
+      hfBuckets,
       minHealthFactor,
       warnings: gm?.warnings || [],
       maxSingleTxClearUsd,
+      optimalProfitChunkUsd,
+      optimalChunkProfitUsd,
       liquidationCheck,
     });
   }
