@@ -463,20 +463,34 @@ contract SaturnBackstopVault {
         return (amt * (dur - elapsed)) / dur;
     }
 
-    function _ptValueUsdat(uint256 ptBal, address oracle) internal view returns (uint256) {
-        if (ptBal >= MIN_PT_REMAINDER) {
+    function _ptValueUsdat(uint256 ptBal, address oracle, uint256 dustCap) internal view returns (uint256) {
+        if (ptBal >= dustCap) {
             return (ptBal * IMorphoOraclePrice(oracle).price()) / ORACLE_PRICE_SCALE;
         }
         if (ptBal == 0) return 0;
-        // Sub-15-PT (<$15) dust degrades gracefully during weekend oracle freezes
+        // Immaterial dust (<max(15 PT, 5 bps of vault cash)) degrades gracefully during weekend oracle freezes
         return (ptBal * _tryStaticUint(oracle, abi.encodeCall(IMorphoOraclePrice.price, ()))) / ORACLE_PRICE_SCALE;
     }
 
-    function _navComponents() internal view returns (uint256 cash, uint256 usdatTotal) {
-        cash = liquidUsdc() + trackedUsdt;
-        usdatTotal = trackedUsdat
-            + _ptValueUsdat(trackedPtSusdat, PT_SUSDAT_USDC_ORACLE)
-            + _ptValueUsdat(trackedPtUsdat, PT_USDAT_USDC_ORACLE);
+    function _susdatValueUsdat(uint256 shares, uint256 dustCap) internal view returns (uint256) {
+        if (shares >= dustCap) return IStakedUSDatVault(SUSDAT).previewRedeem(shares);
+        if (shares == 0) return 0;
+        // Immaterial dust (<max(10 sUSDat, 5 bps of vault cash)) degrades gracefully during weekend oracle freezes
+        return _tryStaticUint(SUSDAT, abi.encodeCall(IStakedUSDatVault.previewRedeem, (shares)));
+    }
+
+    /// @notice Gross mark-to-market NAV before subtracting unvested anti-JIT profit.
+    /// @dev Uses internal tracked balances for sUSDat, USDat, USDT, and held PTs so unsolicited donations
+    ///      (including depegged USDat/PT-USDat or small self-liquidations) can never inflate NAV or brick weekend freezes.
+    function grossAssets() public view returns (uint256 total) {
+        total = liquidUsdc() + trackedUsdt;
+        uint256 dustUsd = total / 2_000; // 5 bps materiality floor against cheap weekend self-liquidation DoS
+        uint256 ptDust = dustUsd > MIN_PT_REMAINDER ? dustUsd : MIN_PT_REMAINDER;
+        uint256 susDust = dustUsd * 1e12 > MIN_SPOT_QUEUE_SHARES ? dustUsd * 1e12 : MIN_SPOT_QUEUE_SHARES;
+
+        uint256 usdatTotal = trackedUsdat
+            + _ptValueUsdat(trackedPtSusdat, PT_SUSDAT_USDC_ORACLE, ptDust)
+            + _ptValueUsdat(trackedPtUsdat, PT_USDAT_USDC_ORACLE, MIN_PT_REMAINDER);
 
         uint256 pendingShares;
         uint256 cancelledSusdat;
@@ -499,9 +513,7 @@ contract SaturnBackstopVault {
                 cancelledSusdat += shares;
             }
         }
-        if (pendingShares != 0) {
-            usdatTotal += IStakedUSDatVault(SUSDAT).previewRedeem(pendingShares);
-        }
+        usdatTotal += _susdatValueUsdat(pendingShares, susDust);
 
         uint256 spotSusdat = trackedSpotSusdat;
         if (cancelledSusdat != 0) {
@@ -509,31 +521,24 @@ contract SaturnBackstopVault {
             uint256 uncounted = actualSusdat > spotSusdat ? actualSusdat - spotSusdat : 0;
             spotSusdat += cancelledSusdat < uncounted ? cancelledSusdat : uncounted;
         }
-        if (spotSusdat >= MIN_SPOT_QUEUE_SHARES) {
-            usdatTotal += IStakedUSDatVault(SUSDAT).previewRedeem(spotSusdat);
-        } else if (spotSusdat != 0) {
-            // Sub-10-share (<$10) un-queueable dust gracefully degrades to $0 during weekend oracle freezes
-            usdatTotal += _tryStaticUint(SUSDAT, abi.encodeCall(IStakedUSDatVault.previewRedeem, (spotSusdat)));
+        usdatTotal += _susdatValueUsdat(spotSusdat, susDust);
+
+        if (usdatTotal != 0) {
+            total += _scaleUsdat(usdatTotal, _usdatEma());
         }
     }
 
-    /// @notice Gross mark-to-market NAV before subtracting unvested anti-JIT profit.
-    /// @dev Uses internal tracked balances for sUSDat, USDat, USDT, and held PTs so unsolicited donations
-    ///      (including depegged USDat/PT-USDat or 1-wei sUSDat) can never inflate NAV or brick weekend freezes.
-    function grossAssets() public view returns (uint256 total) {
-        (uint256 cash, uint256 usdatTotal) = _navComponents();
-        total = cash + (usdatTotal != 0 ? _scaleUsdat(usdatTotal, _usdatEma()) : 0);
-    }
-
-    function _ptDepositUplift(uint256 depPrice) internal view returns (uint256 uplift) {
+    function _ptDepositUplift() internal view returns (uint256 uplift) {
         uint256 ptBal = trackedPtSusdat;
-        if (ptBal < MIN_PT_REMAINDER) return 0;
+        uint256 dustUsd = (liquidUsdc() + trackedUsdt) / 2_000;
+        uint256 ptDust = dustUsd > MIN_PT_REMAINDER ? dustUsd : MIN_PT_REMAINDER;
+        if (ptBal < ptDust) return 0;
         uint256 oracleVal = (ptBal * IMorphoOraclePrice(PT_SUSDAT_USDC_ORACLE).price()) / ORACLE_PRICE_SCALE;
         (, int256 twapPrice,,,) = IChainlinkFeed(PENDLE_SUSDAT_TWAP_ORACLE).latestRoundData();
         if (twapPrice > 0) {
             uint256 twapVal = (ptBal * uint256(twapPrice)) / 1e18;
             if (twapVal > oracleVal) {
-                uplift = _scaleUsdat(twapVal - oracleVal, depPrice);
+                uplift = _scaleUsdat(twapVal - oracleVal, _usdatEma());
             }
         }
     }
@@ -553,17 +558,10 @@ contract SaturnBackstopVault {
         return (shares * (totalAssets() + VIRTUAL_ASSETS)) / (totalSupply + VIRTUAL_SHARES);
     }
 
-    /// @notice Prices new deposits against full gross NAV (marking USDat claims at max(EMA, spot) capped at $1,
-    ///         plus PT-sUSDat TWAP uplift) so back-runners cannot dilute unvested profits, oracle haircuts, or EMA recovery.
+    /// @notice Prices new deposits against manipulation-resistant `grossAssets() + _ptDepositUplift()` (EMA-only,
+    ///         no single-block spot oracle that flash-loans could sandwich against EOA depositors).
     function previewDeposit(uint256 assets) public view returns (uint256) {
-        (uint256 cash, uint256 usdatTotal) = _navComponents();
-        uint256 depPrice = _usdatEma();
-        if (usdatTotal != 0 && depPrice < 1e18) {
-            uint256 spot = _usdatSpot();
-            if (spot > depPrice) depPrice = spot;
-        }
-        uint256 depNav = cash + (usdatTotal != 0 ? _scaleUsdat(usdatTotal, depPrice) : 0) + _ptDepositUplift(depPrice);
-        return (assets * (totalSupply + VIRTUAL_SHARES)) / (depNav + VIRTUAL_ASSETS);
+        return (assets * (totalSupply + VIRTUAL_SHARES)) / (grossAssets() + _ptDepositUplift() + VIRTUAL_ASSETS);
     }
 
     function previewRedeem(uint256 shares) external view returns (uint256) {
@@ -668,8 +666,10 @@ contract SaturnBackstopVault {
 
     function withdraw(uint256 assets, address receiver, address owner) external nonReentrant returns (uint256 shares) {
         if (assets == 0) revert InvalidAmount();
+        uint256 tot = totalAssets();
+        if (tot == 0) revert InvalidAmount();
         uint256 num = assets * (totalSupply + VIRTUAL_SHARES);
-        uint256 den = totalAssets() + VIRTUAL_ASSETS;
+        uint256 den = tot + VIRTUAL_ASSETS;
         shares = (num + den - 1) / den;
         _finishExit(owner, receiver, assets, shares);
     }
@@ -677,7 +677,10 @@ contract SaturnBackstopVault {
     function redeem(uint256 shares, address receiver, address owner) external nonReentrant returns (uint256 assets) {
         if (shares == 0) revert InvalidAmount();
         uint256 lastDep = lastDepositTimestamp[owner];
-        if (shares == totalSupply && (lastDep == 0 || block.timestamp >= lastDep + PROFIT_VESTING_PERIOD)) {
+        if (
+            shares == totalSupply && liquidUsdc() >= grossAssets()
+                && (lastDep == 0 || block.timestamp >= lastDep + PROFIT_VESTING_PERIOD)
+        ) {
             vestingProfitAmount = 0;
         }
         assets = convertToAssets(shares);
@@ -832,10 +835,6 @@ contract SaturnBackstopVault {
                 );
             }
         }
-        if (!effectiveHoldPt && underlyingToken == USDAT && expectedNetUsdat >= MIN_INSTANT_EXIT_CLAIM_USDAT) {
-            lastUsdatArrivalTimestamp = block.timestamp;
-        }
-
         // Hard profitability invariant in USDC terms (scaled by min($1, EMA, spot) to block depeg self-liquidation)
         uint256 expectedValueUsdc = _scaleUsdat(expectedNetUsdat, effUsdatPrice);
         uint256 minRequiredOut =
@@ -943,7 +942,7 @@ contract SaturnBackstopVault {
                     uint256 oracleFloor = (seizedPt * IMorphoOraclePrice(cbOracle).price()) / ORACLE_PRICE_SCALE;
                     if (expectedUsdat < oracleFloor) revert InsufficientOutput(expectedUsdat, oracleFloor);
                 }
-                trackedUsdat += underlyingAmount;
+                _creditTrackedUsdat(underlyingAmount);
             }
         }
 
@@ -1006,8 +1005,7 @@ contract SaturnBackstopVault {
         if (status == uint8(IWithdrawalQueue.RequestStatus.Processed)) {
             uint256 claimed = IWithdrawalQueue(WITHDRAWAL_QUEUE).claim(tokenId);
             if (claimed < netClaimUsdat) revert InsufficientOutput(claimed, netClaimUsdat);
-            trackedUsdat += claimed;
-            lastUsdatArrivalTimestamp = block.timestamp;
+            _creditTrackedUsdat(claimed);
         } else {
             // Clear seller's limit price to 0 so STRC drawdowns can never brick settlement
             IWithdrawalQueue(WITHDRAWAL_QUEUE).updateMinSharePrice(tokenId, 0);
@@ -1137,10 +1135,7 @@ contract SaturnBackstopVault {
             if (!expired && underlyingReceived < oracleFloorUsd) {
                 revert InsufficientOutput(underlyingReceived, oracleFloorUsd);
             }
-            trackedUsdat += underlyingReceived;
-            if (underlyingReceived >= MIN_INSTANT_EXIT_CLAIM_USDAT) {
-                lastUsdatArrivalTimestamp = block.timestamp;
-            }
+            _creditTrackedUsdat(underlyingReceived);
         }
 
         // Vest any oracle-to-par / post-maturity gain linearly over 24h (mirrors liquidateToBackstop anti-JIT guard)
@@ -1158,10 +1153,7 @@ contract SaturnBackstopVault {
 
         usdatClaimed = IWithdrawalQueue(WITHDRAWAL_QUEUE).claim(tokenId);
         _untrackNft(tokenId);
-        trackedUsdat += usdatClaimed;
-        if (usdatClaimed >= MIN_INSTANT_EXIT_CLAIM_USDAT) {
-            lastUsdatArrivalTimestamp = block.timestamp;
-        }
+        _creditTrackedUsdat(usdatClaimed);
 
         emit QueuedNftClaimed(tokenId, usdatClaimed);
     }
@@ -1211,6 +1203,16 @@ contract SaturnBackstopVault {
     }
 
     // ============ Internal Helpers ============
+
+    function _creditTrackedUsdat(uint256 amount) internal {
+        uint256 prev = trackedUsdat;
+        trackedUsdat = prev + amount;
+        // Start the 2h solver priority window only when inventory crosses from <$5k to >=$5k,
+        // preventing repeated >=$5k arrivals from indefinitely starving unwindUsdatViaCurve().
+        if (prev < MIN_INSTANT_EXIT_CLAIM_USDAT && prev + amount >= MIN_INSTANT_EXIT_CLAIM_USDAT) {
+            lastUsdatArrivalTimestamp = block.timestamp;
+        }
+    }
 
     function _reconcileUsdatUnwind(uint256 usdatAmount, uint256 usdcReceived) internal {
         uint256 usdatVal = _scaleUsdat(usdatAmount, _usdatEma());

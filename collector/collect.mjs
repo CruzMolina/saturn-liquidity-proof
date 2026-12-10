@@ -480,14 +480,16 @@ async function quoteCurveSusdatAtNav(rpc, usdNotional, nav, blockTag) {
     };
   }
   const slippageBps = ((usdNotional - q.usdcOut) / usdNotional) * 10000;
+  const maxSlip86Bps = (1 - 1 / morphoLif(0.86)) * 10000;
+  const maxSlip915Bps = (1 - 1 / morphoLif(0.915)) * 10000;
   return {
     notionalUsd: usdNotional,
     sharesIn: Number((usdNotional / nav).toFixed(2)),
     usdcOut: Number(q.usdcOut.toFixed(2)),
     effectivePricePerShare: Number((q.usdcOut / (usdNotional / nav)).toFixed(6)),
     slippageBps: Number(slippageBps.toFixed(1)),
-    clears86LltvAtNav: slippageBps <= morphoLiquidationBonusBps(0.86),
-    clears915LltvAtNav: slippageBps <= morphoLiquidationBonusBps(0.915),
+    clears86LltvAtNav: slippageBps <= maxSlip86Bps,
+    clears915LltvAtNav: slippageBps <= maxSlip915Bps,
   };
 }
 
@@ -830,10 +832,12 @@ async function collectMorpho(rpc, sharePriceUsd, blockTag, blockTimestamp) {
 
   try {
     const qPositions = `
-      query($ids: [String!]) {
+      query($key: String!) {
         marketPositions(
           first: 200,
-          where: { chainId_in: [1], marketUniqueKey_in: $ids, borrowShares_gte: 1 }
+          where: { chainId_in: [1], marketUniqueKey_in: [$key], borrowShares_gte: 1 }
+          orderBy: BorrowShares
+          orderDirection: Desc
         ) {
           items {
             market { marketId }
@@ -843,25 +847,31 @@ async function collectMorpho(rpc, sharePriceUsd, blockTag, blockTimestamp) {
         }
       }
     `;
-    const pRes = await fetchJson("https://api.morpho.org/graphql", {
-      method: "POST",
-      body: JSON.stringify({ query: qPositions, variables: { ids } }),
-    });
-    for (const pos of pRes?.data?.marketPositions?.items || []) {
-      const mid = pos?.market?.marketId?.toLowerCase();
-      if (!mid) continue;
-      const borrowUsd = Number((pos?.state?.borrowAssetsUsd || 0).toFixed(2));
-      if (borrowUsd < 1) continue;
-      if (!positionsByMarket[mid]) positionsByMarket[mid] = [];
-      positionsByMarket[mid].push({
-        borrowUsd,
-        collateralUsd: Number((pos?.state?.collateralUsd || 0).toFixed(2)),
-        healthFactor: pos?.healthFactor ? Number(Number(pos.healthFactor).toFixed(4)) : null,
-      });
-    }
-    for (const mid of Object.keys(positionsByMarket)) {
-      positionsByMarket[mid].sort((a, b) => b.borrowUsd - a.borrowUsd);
-    }
+    await Promise.all(
+      ids.map(async (id) => {
+        try {
+          const pRes = await fetchJson("https://api.morpho.org/graphql", {
+            method: "POST",
+            body: JSON.stringify({ query: qPositions, variables: { key: id } }),
+          });
+          const mid = id.toLowerCase();
+          const list = [];
+          for (const pos of pRes?.data?.marketPositions?.items || []) {
+            const borrowUsd = Number((pos?.state?.borrowAssetsUsd || 0).toFixed(2));
+            if (borrowUsd < 1) continue;
+            list.push({
+              borrowUsd,
+              collateralUsd: Number((pos?.state?.collateralUsd || 0).toFixed(2)),
+              healthFactor: pos?.healthFactor ? Number(Number(pos.healthFactor).toFixed(4)) : null,
+            });
+          }
+          list.sort((a, b) => b.borrowUsd - a.borrowUsd);
+          positionsByMarket[mid] = list;
+        } catch {
+          // ignore per-market error
+        }
+      })
+    );
   } catch {
     positionsByMarket = {};
   }

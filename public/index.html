@@ -279,7 +279,7 @@
           <thead>
             <tr>
               <th>Market (Morpho / Oracle)</th>
-              <th class="num">Oracle Price (vs NAV)</th>
+              <th class="num">Oracle Price (vs Ref)</th>
               <th class="num">LLTV / Bonus</th>
               <th class="num">Supply / Borrow</th>
               <th class="num">Utilization</th>
@@ -342,7 +342,7 @@
                 <th class="num">Sell Size (NAV)</th>
                 <th class="num">USDC Out</th>
                 <th class="num">Slippage (bps)</th>
-                <th class="num" id="col-h4">sUSDat/USDT (438bp)</th>
+                <th class="num" id="col-h4">sUSDat/USDT (420bp)</th>
                 <th class="num" id="col-h5">sUSDat/USDC (w/ Oracle)</th>
               </tr>
             </thead>
@@ -427,7 +427,7 @@
               <div class="s" style="font-size:11px;color:var(--muted);margin-top:3px;" id="kv-pendle-usd-sub">—</div>
             </div>
             <div class="kv">
-              <div class="k">Shared Curve USDC Depth</div>
+              <div class="k">Siloed Curve USDC Ceilings</div>
               <div class="v" id="kv-shared-usdc">—</div>
               <div class="s" style="font-size:11px;color:var(--muted);margin-top:3px;" id="kv-shared-usdc-sub">—</div>
             </div>
@@ -513,14 +513,14 @@
     <details class="section card" style="padding:14px 18px;">
       <summary style="cursor:pointer; list-style:none; display:flex; flex-wrap:wrap; justify-content:space-between; align-items:center; gap:10px;">
         <div>
-          <strong style="font-size:13px;">Engineering R&amp;D Reference Contracts (Undeployed · Unaudited · 45/45 Live Mainnet Fork-Tested)</strong>
+          <strong style="font-size:13px;">Engineering R&amp;D Reference Contracts (Undeployed · Unaudited · 46/46 Live Mainnet Fork-Tested)</strong>
           <div style="font-size:11.5px; color:var(--muted); margin-top:2px;">Open-source Solidity reference architectures verified in Foundry fork CI — click to view source links (not live deployed TVL).</div>
         </div>
-        <span class="badge neutral">R&amp;D Reference · 45/45 Fork Proofs ▾</span>
+        <span class="badge neutral">R&amp;D Reference · 46/46 Fork Proofs ▾</span>
       </summary>
       <div style="display:flex; gap:8px; flex-wrap:wrap; margin-top:12px; padding-top:10px; border-top:1px solid var(--border);">
         <a class="badge neutral" href="https://github.com/CruzMolina/saturn-liquidity-proof/blob/main/contracts/src/SaturnMorphoLiquidator.sol" target="_blank" rel="noopener noreferrer">SaturnMorphoLiquidator.sol (15/15 Fork) ↗</a>
-        <a class="badge neutral" href="https://github.com/CruzMolina/saturn-liquidity-proof/blob/main/contracts/src/SaturnBackstopVault.sol" target="_blank" rel="noopener noreferrer">SaturnBackstopVault.sol (30/30 Fork) ↗</a>
+        <a class="badge neutral" href="https://github.com/CruzMolina/saturn-liquidity-proof/blob/main/contracts/src/SaturnBackstopVault.sol" target="_blank" rel="noopener noreferrer">SaturnBackstopVault.sol (31/31 Fork) ↗</a>
         <a class="badge neutral" href="https://github.com/CruzMolina/saturn-liquidity-proof/blob/main/bot/monitor.mjs" target="_blank" rel="noopener noreferrer">Read-Only Morpho Monitor (bot/monitor.mjs) ↗</a>
       </div>
     </details>
@@ -686,17 +686,16 @@
       const primaryForKpi = morphoMarkets.filter((m) => m.primary !== false && m.borrowUsd >= 5000);
       const pSusForKpi = pendleMarkets.find((p) => p.name === "sUSDat");
       const pUsdForKpi = pendleMarkets.find((p) => p.name === "USDat");
-      const kpiYieldOf = (m) =>
-        m.collateralKind === "PT-sUSDat" ? (pSusForKpi?.impliedApyPct ?? 11.0)
-          : m.collateralKind === "PT-USDat" ? (pUsdForKpi?.impliedApyPct ?? 6.5)
-            : 11.0;
       const totalPreKinkUsd = primaryForKpi.reduce(
         (acc, m) => acc + Math.max(0, (m.supplyUsd || 0) * 0.9 - (m.borrowUsd || 0)),
         0
       );
-      const posCarryPreKinkUsd = primaryForKpi.reduce((acc, m) => {
-        const carry = kpiYieldOf(m) - (m.borrowApyPct ?? 6.0);
-        return acc + (carry > 0 ? Math.max(0, (m.supplyUsd || 0) * 0.9 - (m.borrowUsd || 0)) : 0);
+      // Objective live on-chain positive-carry pre-kink cap (Pendle PT markets with impliedApy > borrowApy; excludes assumed spot yields)
+      const ptPosCarryPreKinkUsd = primaryForKpi.reduce((acc, m) => {
+        if (!m.collateralKind.startsWith("PT")) return acc;
+        const ptY = m.collateralKind === "PT-sUSDat" ? pSusForKpi?.impliedApyPct : pUsdForKpi?.impliedApyPct;
+        if (ptY == null || m.borrowApyPct == null || ptY <= m.borrowApyPct) return acc;
+        return acc + Math.max(0, (m.supplyUsd || 0) * 0.9 - (m.borrowUsd || 0));
       }, 0);
       const ptSusKpi = morphoMarkets.find((m) => m.collateralKind === "PT-sUSDat");
       const ptSusPreKink = ptSusKpi
@@ -710,13 +709,13 @@
         spreadEl.textContent = carryTag;
         spreadEl.style.color = "var(--green)";
         document.getElementById("kpi-spread-sub").textContent =
-          `${fmtUsd(ptSusPreKink)} PT-sUSDat open · ${fmtUsd(posCarryPreKinkUsd)} pos-carry pre-kink`;
+          `${fmtUsd(ptSusPreKink)} PT-sUSDat open · ${fmtUsd(ptPosCarryPreKinkUsd)} PT pos-carry pre-kink`;
       } else {
-        spreadLbl.textContent = "Positive-Carry Pre-Kink Cap";
-        spreadEl.textContent = fmtUsd(posCarryPreKinkUsd);
-        spreadEl.style.color = posCarryPreKinkUsd >= 100000 ? "var(--amber)" : "var(--red)";
+        spreadLbl.textContent = "PT Positive-Carry Pre-Kink";
+        spreadEl.textContent = fmtUsd(ptPosCarryPreKinkUsd);
+        spreadEl.style.color = ptPosCarryPreKinkUsd >= 100000 ? "var(--amber)" : "var(--red)";
         document.getElementById("kpi-spread-sub").textContent =
-          `Total pre-kink ${fmtUsd(totalPreKinkUsd)} · PT-sUSDat ${carryTag} CAPPED (90%)`;
+          `All 5 mkts pre-kink ${fmtUsd(totalPreKinkUsd)} · PT-sUSDat ${carryTag} CAPPED (90%)`;
       }
 
       // Morpho Primary Matrix (grouped by underlying collateral risk: STRCon credit vs 1:1 PYUSDx PT-USDat)
@@ -769,7 +768,9 @@
                 const ratio = 1 + m.oracleVsNavPct / 100;
                 const effLltv = (m.lltvPct * ratio).toFixed(1);
                 const effBonus = Math.round(((1 + m.liquidationBonusBps / 10000) / ratio - 1) * 10000);
-                return `<div style="font-size:10.5px;color:var(--cyan);">eff ${effLltv}% / +${effBonus}bp vs NAV</div>`;
+                const maxNavSlip = Math.round((1 - ratio / (1 + m.liquidationBonusBps / 10000)) * 10000);
+                const refLbl = m.collateralKind === "PT-sUSDat" ? "vs TWAP" : "vs NAV";
+                return `<div style="font-size:10.5px;color:var(--cyan);" title="+${effBonus}bp gross bonus per $1 debt repaid = ${maxNavSlip}bp max secondary slippage on seized collateral ${refLbl}">eff ${effLltv}% / +${effBonus}bp ${refLbl}</div>`;
               })()
             : "";
         const largestHfSub =
@@ -782,16 +783,19 @@
             : "";
         const optChunkSub =
           m.optimalProfitChunkUsd
-            ? `<div style="font-size:10.5px;color:var(--dim);" title="Profit-maximizing 1-tx chunk & estimated net searcher profit vs breakeven ceiling">opt ${fmtUsd(m.optimalProfitChunkUsd)}${optProfitTag}</div>`
+            ? `<div style="font-size:10.5px;color:var(--dim);" title="Profit-maximizing 1-tx chunk & estimated net searcher profit (pre-gas/builder-tip) vs breakeven ceiling">opt ${fmtUsd(m.optimalProfitChunkUsd)}${optProfitTag}</div>`
             : "";
         const hb = m.hfBuckets;
         let hfBucketSub = "";
         if (hb) {
-          const tip = `Debt-at-risk buckets: <1.05 HF ${fmtUsd(hb.under105Usd)} · 1.05–1.10 ${fmtUsd(hb.between105And110Usd)} · 1.10–1.20 ${fmtUsd(hb.between110And120Usd)}`;
-          if ((hb.under105Usd || 0) >= 1000) {
-            hfBucketSub = `<div style="font-size:10.5px;color:var(--amber);" title="${tip}">&lt;1.05: ${fmtUsd(hb.under105Usd)}</div>`;
-          } else if ((hb.between105And110Usd || 0) >= 1000) {
-            hfBucketSub = `<div style="font-size:10.5px;color:var(--dim);" title="${tip}">&lt;1.10: ${fmtUsd(hb.between105And110Usd)}</div>`;
+          const lt105 = hb.lt105Usd ?? hb.under105Usd ?? 0;
+          const b105 = hb.b105to110Usd ?? hb.between105And110Usd ?? 0;
+          const b110 = hb.b110to120Usd ?? hb.between110And120Usd ?? 0;
+          const tip = `Debt-at-risk buckets: <1.05 HF ${fmtUsd(lt105)} · 1.05–1.10 ${fmtUsd(b105)} · 1.10–1.20 ${fmtUsd(b110)}`;
+          if (lt105 >= 1000) {
+            hfBucketSub = `<div style="font-size:10.5px;color:var(--amber);" title="${tip}">&lt;1.05: ${fmtUsd(lt105)}</div>`;
+          } else if (b105 >= 1000) {
+            hfBucketSub = `<div style="font-size:10.5px;color:var(--dim);" title="${tip}">1.05–1.10: ${fmtUsd(b105)}</div>`;
           }
         }
 
@@ -859,6 +863,7 @@
       const usdtMkt = morphoMarkets.find((m) => m.label === "sUSDat / USDT");
       const ptSusMkt = morphoMarkets.find((m) => m.collateralKind === "PT-sUSDat");
       const ptUsdMkt = morphoMarkets.find((m) => m.label === "PT-USDat-14JAN2027 / USDC");
+      const ptUsdUsdtMkt = morphoMarkets.find((m) => m.label === "PT-USDat-14JAN2027 / USDT");
       const calloutEl = document.getElementById("curator-callout");
 
       if (!oracle.healthy || !usdcMkt?.oracleLive) {
@@ -877,8 +882,8 @@
 
         calloutEl.innerHTML =
           `<strong>Curator Takeaway (Live Per-Market Clearance):</strong> ${usdcText} ` +
-          `On larger whale markets, 1st-tx secondary-market ceilings clear <strong>${fmtExactUsd(usdtMkt?.maxSingleTxClearUsd)}</strong> on <code>sUSDat/USDT</code>, <strong>${fmtExactUsd(ptSusMkt?.maxSingleTxClearUsd)}</strong> on <code>PT-sUSDat/USDC</code>, and <strong>${fmtExactUsd(ptUsdMkt?.maxSingleTxClearUsd)}</strong> on <code>PT-USDat/USDC</code> — above Curve's available USDC reserves, larger exits rely on primary <code>USDat</code> arb refill or a standing institutional backstop. ` +
-          `<span style="color:var(--muted);">(Shared-pool &amp; Pendle cap note: <code>sUSDat</code> + <code>PT-sUSDat</code> markets share the same <strong>${fmtUsd(pools.curveSusdatUsdc.usdcBalance)}</strong> Curve <code>sUSDat/USDC</code> pool and <code>PT-USDat</code> USDC/USDT markets share the same <strong>${fmtUsd(pools.curveUsdatUsdc.usdcBalance)}</strong> Curve <code>USDat/USDC</code> pool — ceilings are not additive in a simultaneous cascade; pre-maturity PT swaps are additionally bounded by Pendle AMM's 96% <code>MarketProportionTooHigh</code> cap until 1:1 maturity redemption.)</span>`;
+          `On larger whale markets, 1st-tx secondary-market ceilings clear <strong>${fmtExactUsd(usdtMkt?.maxSingleTxClearUsd)}</strong> on <code>sUSDat/USDT</code>, <strong>${fmtExactUsd(ptSusMkt?.maxSingleTxClearUsd)}</strong> on <code>PT-sUSDat/USDC</code>, <strong>${fmtExactUsd(ptUsdMkt?.maxSingleTxClearUsd)}</strong> on <code>PT-USDat/USDC</code>, and <strong>${fmtExactUsd(ptUsdUsdtMkt?.maxSingleTxClearUsd)}</strong> on <code>PT-USDat/USDT</code> — above Curve's available USDC reserves, larger exits rely on primary <code>USDat</code> arb refill or a standing institutional backstop. ` +
+          `<span style="color:var(--muted);">(Siloed-pool &amp; Pendle cap note: <code>sUSDat</code> + <code>PT-sUSDat</code> share one <strong>${fmtUsd(pools.curveSusdatUsdc.usdcBalance)}</strong> Curve <code>sUSDat/USDC</code> silo and <code>PT-USDat</code> USDC/USDT share one <strong>${fmtUsd(pools.curveUsdatUsdc.usdcBalance)}</strong> Curve <code>USDat/USDC</code> silo — ceilings are non-additive across simultaneous cascades; pre-maturity PT swaps are additionally bounded by Pendle AMM's 96% <code>MarketProportionTooHigh</code> cap until 1:1 maturity redemption.)</span>`;
       }
 
       // Dynamic Context Strip (100% live on-chain receipts — zero stale hardcoded copy)
@@ -909,7 +914,7 @@
           ? ` On <code>PT-sUSDat</code>, Pendle's high-watermark <code>pyIndex</code> (${ptSusNoteMkt.pendlePyIndex.toFixed(4)}) sets the 900s TWAP spot to <strong>$${ptSusNoteMkt.pendleTwapUsd.toFixed(4)}</strong>, then <code>ConstantOracle 0.945</code> marks Morpho collateral to <strong>$${ptSusNoteMkt.oraclePriceUsd.toFixed(4)}</strong>.`
           : "";
       document.getElementById("note-oracle-body").innerHTML =
-        `Both <code>sUSDat/USDC</code> (<a href="https://etherscan.io/address/0x5228F1C53475EC7a7Be9099B5bC549268016461d" target="_blank" rel="noopener noreferrer"><code>0x5228F1…</code></a>) and <code>PT-sUSDat/USDC</code> (<a href="https://etherscan.io/address/0xf8D5E47A54DA277F3D6b8946D8D87969469CDC4D" target="_blank" rel="noopener noreferrer"><code>0xf8D5E4…</code></a>) multiply spot/TWAP value by <a href="https://etherscan.io/address/0x8Ec1C3481eD7D02c7d1b3B4ab7793588AAcCf56A" target="_blank" rel="noopener noreferrer"><code>ConstantOracle 0.945</code></a> (explicit -${discText} curator haircut).${pyIdxText}`;
+        `Both <code>sUSDat/USDC</code> (<a href="https://etherscan.io/address/0x5228F1C53475EC7a7Be9099B5bC549268016461d" target="_blank" rel="noopener noreferrer"><code>0x5228F1…</code></a>) and <code>PT-sUSDat/USDC</code> (<a href="https://etherscan.io/address/0xf8D5E47A54DA277F3D6b8946D8D87969469CDC4D" target="_blank" rel="noopener noreferrer"><code>0xf8D5E4…</code></a>) multiply spot/TWAP value by <a href="https://etherscan.io/address/0x8Ec1C3481eD7D02c7d1b3B4ab7793588AAcCf56A" target="_blank" rel="noopener noreferrer"><code>ConstantOracle 0.945</code></a> (explicit -${discText} curator haircut), whereas <code>sUSDat/USDT</code> marks at live NAV (no haircut, 86% LLTV).${pyIdxText}`;
 
       const modeDesc =
         vault.marketMode === "Elevated"
@@ -965,17 +970,22 @@
         histSumEl.innerHTML =
           `${histPrefix} (<span style="color:var(--text);">${spanLabel}</span>${spanHrs < 168 ? ", building 30d history" : ""}): <strong style="color:${freezeCount === 0 ? "var(--green)" : "var(--amber)"};">${okCount}/${HISTORY.length} 6h slots OK</strong> · ${freezeCount} freeze${freezeCount === 1 ? "" : "s"} · peak ${maxDev.toFixed(1)} bp`;
         const recent = HISTORY.slice(-48);
-        histTicksEl.innerHTML = recent
+        const padSlots = Math.max(0, 48 - recent.length);
+        const filledHtml = recent
           .map((h) => {
             const bg = !h.oracleHealthy
               ? "var(--red)"
               : (h.deviationBps ?? 0) >= 70
                 ? "var(--amber)"
                 : "var(--green)";
-            const tip = `${h.ts?.slice(0, 16) || ""} UTC | #${h.block} | ${h.oracleHealthy ? "OK" : h.revertError || "FROZEN"} (${h.deviationBps ?? "—"} bps) | Curve USDC ${fmtUsd((h.curveSusUsdc || 0) + (h.curveUsdUsdc || 0))}`;
-            return `<div title="${tip}" style="flex:1; min-width:4px; border-radius:2px; background:${bg}; opacity:0.88;"></div>`;
+            const tip = `${h.ts?.slice(0, 16) || ""} UTC | #${h.block} | ${h.oracleHealthy ? "OK" : h.revertError || "FROZEN"} (${h.deviationBps ?? "—"} bps) | sUSDat Curve ${fmtUsd(h.curveSusUsdc || 0)} · USDat Curve ${fmtUsd(h.curveUsdUsdc || 0)}`;
+            return `<div title="${tip}" style="flex:1; min-width:4px; border-radius:2px; background:${bg}; opacity:0.9;"></div>`;
           })
           .join("");
+        const emptyHtml = Array.from({ length: padSlots }, () =>
+          `<div title="Future 6h checkpoint slot (building 30d history)" style="flex:1; min-width:4px; border-radius:2px; background:rgba(148,163,184,0.12);"></div>`
+        ).join("");
+        histTicksEl.innerHTML = filledHtml + emptyHtml;
       } else {
         histSumEl.textContent = "Rolling Uptime Ledger: accumulating 6h checkpoints…";
         histTicksEl.innerHTML = "";
@@ -1014,32 +1024,35 @@
           `Implied APY: ${pUsd.impliedApyPct}% · Exp ${pUsd.expiry.slice(0, 10)}`;
       }
 
-      const sharedUsdc = (pools.curveSusdatUsdc.usdcBalance || 0) + (pools.curveUsdatUsdc.usdcBalance || 0);
-      document.getElementById("kv-shared-usdc").textContent = fmtUsd(sharedUsdc);
+      document.getElementById("kv-shared-usdc").textContent =
+        `${fmtUsd(pools.curveSusdatUsdc.usdcBalance)} / ${fmtUsd(pools.curveUsdatUsdc.usdcBalance)}`;
       document.getElementById("kv-shared-usdc-sub").textContent =
-        `${fmtUsd(pools.curveSusdatUsdc.usdcBalance)} sUSDat pool + ${fmtUsd(pools.curveUsdatUsdc.usdcBalance)} USDat pool (shared across 5 markets)`;
+        `Two separate silos: sUSDat/USDC (STRCon mkts) · USDat/USDC (PT-USDat mkts)`;
 
-      // Populate Simulator Select (primary markets only — prefer positive-carry markets with >= $25k pre-kink headroom)
+      // Populate Simulator Select (prefer objective live positive-carry PT markets with pre-kink headroom)
       const sel = document.getElementById("sim-market");
       if (sel.options.length === 0) {
         sel.innerHTML = primaryMarkets
           .map((m) => `<option value="${m.marketId}">${m.label} (Idle ${fmtUsd(m.idleLiquidityUsd)} · Borrow ${m.borrowApyPct !== null ? m.borrowApyPct.toFixed(2) + "%" : "n/a"})</option>`)
           .join("");
         const preKinkOf = (m) => Math.max(0, (m.supplyUsd || 0) * 0.9 - (m.borrowUsd || 0));
-        const yieldOf = (m) =>
-          m.collateralKind === "PT-sUSDat" ? (pSus?.impliedApyPct ?? 11.0)
-            : m.collateralKind === "PT-USDat" ? (pUsd?.impliedApyPct ?? 6.5)
-              : 11.0;
-        const carryOf = (m) => yieldOf(m) - (m.borrowApyPct ?? 6.0);
-        const ptOpt = primaryMarkets.find((m) => m.collateralKind === "PT-sUSDat");
-        const posCarryViable = primaryMarkets
-          .filter((m) => preKinkOf(m) >= 10000 && carryOf(m) > 0)
-          .sort((a, b) => carryOf(b) - carryOf(a) || preKinkOf(b) - preKinkOf(a));
+        const ptYieldOf = (m) =>
+          m.collateralKind === "PT-sUSDat" ? pSus?.impliedApyPct
+            : m.collateralKind === "PT-USDat" ? pUsd?.impliedApyPct
+              : null;
+        const ptCarryOf = (m) => {
+          const y = ptYieldOf(m);
+          return y != null && m.borrowApyPct != null ? y - m.borrowApyPct : -999;
+        };
+        const ptSusOpt = primaryMarkets.find((m) => m.collateralKind === "PT-sUSDat");
+        const ptPosCarry = primaryMarkets
+          .filter((m) => m.collateralKind.startsWith("PT") && preKinkOf(m) >= 25000 && ptCarryOf(m) > 0)
+          .sort((a, b) => ptCarryOf(b) - ptCarryOf(a) || preKinkOf(b) - preKinkOf(a));
         const bestCap = [...primaryMarkets].sort((a, b) => preKinkOf(b) - preKinkOf(a))[0];
-        if (ptOpt && preKinkOf(ptOpt) >= 10000 && carryOf(ptOpt) > 0) {
-          sel.value = ptOpt.marketId;
-        } else if (posCarryViable.length > 0) {
-          sel.value = posCarryViable[0].marketId;
+        if (ptSusOpt && preKinkOf(ptSusOpt) >= 25000 && ptCarryOf(ptSusOpt) > 0) {
+          sel.value = ptSusOpt.marketId;
+        } else if (ptPosCarry.length > 0) {
+          sel.value = ptPosCarry[0].marketId;
         } else if (bestCap) {
           sel.value = bestCap.marketId;
         }
@@ -1107,8 +1120,10 @@
           ? 1 + usdcMktForChart.oracleVsNavPct / 100
           : 0.945;
       const oracleAdjustedCeilingBps = Math.round((1 - haircutRatio / 1.02617) * 10000);
+      const navSlip86Bps = 420.0; // Exact 1 - 1/LIF(0.86) = 1 - 1/1.04384
+      const navSlip915Bps = 255.0; // Exact 1 - 1/LIF(0.915) = 1 - 1/1.02617
 
-      document.getElementById("col-h4").textContent = isSus ? "sUSDat/USDT (438bp)" : "Peg (<25 bps)";
+      document.getElementById("col-h4").textContent = isSus ? "sUSDat/USDT (420bp)" : "Peg (<25 bps)";
       document.getElementById("col-h5").textContent = isSus
         ? `sUSDat/USDC (${oracleAdjustedCeilingBps}bp w/ Oracle)`
         : "Inside USDC Depth";
@@ -1116,7 +1131,7 @@
       document.getElementById("quotes-tbody").innerHTML = allQuotes
         .map((q) => {
           const b4 = isSus
-            ? q.slippageBps <= 438.4 ? `<span class="badge green">PASS</span>` : `<span class="badge red">EXCEEDS</span>`
+            ? q.slippageBps <= navSlip86Bps ? `<span class="badge green">PASS</span>` : `<span class="badge red">EXCEEDS</span>`
             : q.slippageBps <= 25 ? `<span class="badge green">TIGHT</span>` : q.slippageBps <= 100 ? `<span class="badge amber">WIDE</span>` : `<span class="badge red">DEPLETED</span>`;
           const b5 = isSus
             ? q.slippageBps <= oracleAdjustedCeilingBps ? `<span class="badge green">PASS</span>` : `<span class="badge red">EXCEEDS</span>`
@@ -1167,14 +1182,14 @@
       const refLines = isSus
         ? `
           <line x1="${padL}" y1="${sy(oracleAdjustedCeilingBps)}" x2="${W - padR}" y2="${sy(oracleAdjustedCeilingBps)}" stroke="#06b6d4" stroke-dasharray="5,4" stroke-width="1.5" />
-          <line x1="${padL}" y1="${sy(438.4)}" x2="${W - padR}" y2="${sy(438.4)}" stroke="#10b981" stroke-dasharray="5,4" stroke-width="1.5" />
-          <line x1="${padL}" y1="${sy(261.7)}" x2="${W - padR}" y2="${sy(261.7)}" stroke="#f59e0b" stroke-dasharray="5,4" stroke-width="1.5" />
+          <line x1="${padL}" y1="${sy(navSlip86Bps)}" x2="${W - padR}" y2="${sy(navSlip86Bps)}" stroke="#10b981" stroke-dasharray="5,4" stroke-width="1.5" />
+          <line x1="${padL}" y1="${sy(navSlip915Bps)}" x2="${W - padR}" y2="${sy(navSlip915Bps)}" stroke="#f59e0b" stroke-dasharray="5,4" stroke-width="1.5" />
           <line x1="${padL + 10}" y1="${padT + 8}" x2="${padL + 26}" y2="${padT + 8}" stroke="#06b6d4" stroke-dasharray="4,3" stroke-width="1.5" />
-          <text x="${padL + 32}" y="${padT + 11}" text-anchor="start" fill="#06b6d4" font-size="10" font-family="monospace">sUSDat/USDC 91.5% LLTV (${oracleAdjustedCeilingBps}bp w/ -5.5% Oracle)</text>
+          <text x="${padL + 32}" y="${padT + 11}" text-anchor="start" fill="#06b6d4" font-size="10" font-family="monospace">sUSDat/USDC 91.5% LLTV (${oracleAdjustedCeilingBps}bp max slip on NAV w/ -5.5% Oracle)</text>
           <line x1="${padL + 10}" y1="${padT + 22}" x2="${padL + 26}" y2="${padT + 22}" stroke="#10b981" stroke-dasharray="4,3" stroke-width="1.5" />
-          <text x="${padL + 32}" y="${padT + 25}" text-anchor="start" fill="#10b981" font-size="10" font-family="monospace">sUSDat/USDT 86% LLTV (438bp at NAV)</text>
+          <text x="${padL + 32}" y="${padT + 25}" text-anchor="start" fill="#10b981" font-size="10" font-family="monospace">sUSDat/USDT 86% LLTV (420bp max slip on NAV · 1-1/LIF)</text>
           <line x1="${padL + 10}" y1="${padT + 36}" x2="${padL + 26}" y2="${padT + 36}" stroke="#f59e0b" stroke-dasharray="4,3" stroke-width="1.5" />
-          <text x="${padL + 32}" y="${padT + 39}" text-anchor="start" fill="#f59e0b" font-size="10" font-family="monospace">91.5% LLTV Base LIF (262bp at NAV)</text>
+          <text x="${padL + 32}" y="${padT + 39}" text-anchor="start" fill="#f59e0b" font-size="10" font-family="monospace">91.5% LLTV Base (255bp max slip on NAV · 1-1/LIF)</text>
         `
         : (() => {
             const hiddenCliff = CHART_ZOOM_EXEC ? allQuotes.find((q) => q.notionalUsd > 350000 && q.exceedsUsdcReserves) : null;
@@ -1194,7 +1209,7 @@
           const clipped = q.slippageBps > maxY;
           const color = !isSus
             ? clipped || q.exceedsUsdcReserves ? "#f43f5e" : q.slippageBps <= 25 ? "#10b981" : "#f59e0b"
-            : q.slippageBps <= 438.4 ? "#10b981" : q.slippageBps <= oracleAdjustedCeilingBps ? "#06b6d4" : "#f43f5e";
+            : q.slippageBps <= navSlip86Bps ? "#10b981" : q.slippageBps <= oracleAdjustedCeilingBps ? "#06b6d4" : "#f43f5e";
           const clipLabel = clipped
             ? `<text x="${sx(q.notionalUsd) - 4}" y="${sy(q.slippageBps) - 7}" text-anchor="end" fill="#f43f5e" font-size="9.5" font-family="monospace">${Math.round(q.slippageBps)}bp</text>`
             : "";
@@ -1252,17 +1267,17 @@
       document.getElementById("sim-yield").value = defYield.toFixed(2);
       document.getElementById("sim-yield-hint").textContent = yieldHint;
 
-      // Auto-size default equity to fit inside pre-kink headroom (and under PT maturity breakeven when applicable)
+      // Auto-size default equity to a realistic institutional clip ($25k–$50k when pre-kink allows)
       const preKinkBorrow = Math.max(0, (m.supplyUsd || 0) * 0.9 - (m.borrowUsd || 0));
       const levNow = Number(document.getElementById("sim-lev").value) || 3;
       if (levNow > 1) {
         const fitEquity = Math.floor(((preKinkBorrow * 0.8) / (levNow - 1)) / 1000) * 1000;
-        let clampedDefault = Math.max(5000, Math.min(50000, fitEquity || 5000));
+        let clampedDefault = Math.max(25000, Math.min(50000, fitEquity || 25000));
         if (m.daysToExpiry !== null && m.collateralKind === "PT-USDat") {
           const borrowApy = m.borrowApyPct ?? 6.0;
           const netApyEst = defYield * levNow - borrowApy * (levNow - 1);
           if (netApyEst > 0) {
-            for (const cand of [clampedDefault, 25000, 15000, 10000, 5000]) {
+            for (const cand of [clampedDefault, 25000, 15000]) {
               if (cand > clampedDefault) continue;
               const col = cand * levNow;
               const slip = interpolateSlippageBps(SNAP.pools.curveUsdatUsdc.quotes, col);
@@ -1346,6 +1361,11 @@
       const exceedsCurveUsdc = !isQueueKyb && totalCollat > (exitCurvePool?.usdcBalance || 0);
       const usdatCurveSlipBps = interpolateSlippageBps(SNAP.pools.curveUsdatUsdc.quotes, totalCollat);
       const usdatToUsdcExitBps = isQueueKyb ? 5 : usdatCurveSlipBps;
+      const maxQuotedPendleUsd =
+        !isQueueExit && m.pendleImpactQuotes && m.pendleImpactQuotes.length > 0
+          ? m.pendleImpactQuotes[m.pendleImpactQuotes.length - 1].notionalUsd
+          : null;
+      const exceedsQuotedPendle = maxQuotedPendleUsd !== null && totalCollat > maxQuotedPendleUsd;
       const pendleExitBps =
         !isQueueExit && m.pendleImpactQuotes && m.pendleImpactQuotes.length > 0
           ? interpolateSlippageBps(m.pendleImpactQuotes, totalCollat)
@@ -1379,6 +1399,9 @@
         warnings.push(`EXCEEDS LIVE IDLE LIQUIDITY: ${fmtUsd(totalBorrow)} borrow requested vs ${fmtUsd(idleAvail)} idle ${m.loanSymbol} available (utilization hits ${(postUtil * 100).toFixed(1)}%, triggering Morpho's 90% IRM kink → ${postBorrowApy.toFixed(2)}% borrow APY).`);
       } else if (postUtil > 0.9 && totalBorrow > 0) {
         warnings.push(`IRM KINK TRIGGERED: Trade pushes utilization to ${(postUtil * 100).toFixed(1)}% (>90% target), raising borrow APY from ${preBorrowApy.toFixed(2)}% → ${postBorrowApy.toFixed(2)}%.`);
+      }
+      if (exceedsQuotedPendle) {
+        warnings.push(`EXCEEDS QUOTED PENDLE AMM DEPTH: ${fmtUsd(totalCollat)} exceeds max live Pendle quote (${fmtUsd(maxQuotedPendleUsd)}) — real Pendle AMM exit impact scales sharply higher above quoted depth (switch to Maturity → Curve to avoid Pendle AMM exit).`);
       }
       if (exceedsCurveUsdc) {
         const poolLabel = isQueueCurve || !isSusUnderlying ? "USDat/USDC" : "sUSDat/USDC";

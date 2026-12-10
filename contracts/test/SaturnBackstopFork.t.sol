@@ -1887,9 +1887,9 @@ contract SaturnBackstopForkTest {
         require(usdcPaid > 0, "buyQueuedNft failed at 0.997");
         require(backstop.totalAssets() + 2 >= totalBeforeBuy, "M-1: totalAssets dropped on 0.997 buyQueuedNft");
 
-        // 2. H-2 & passive EMA recovery: during a deeper EMA dip ($0.95) while spot snaps back to $1.00,
-        //    previewDeposit() prices incoming deposits using max(EMA, spot) = $1.00 (blocking passive EMA-recovery JIT),
-        //    AND filling trackedUsdat at 99.95c vests the +4.95% step-up over 24h (0-wei instant jump in totalAssets()).
+        // 2. H-1 & H-2: During an EMA dip ($0.95), a flash-loan pushing Curve spot to $1.00 MUST NOT distort
+        //    previewDeposit() (zero EOA deposit sandwich!), AND filling trackedUsdat at 99.95c vests the +4.95%
+        //    EMA-recovery step-up over 24h (0-wei instant jump in totalAssets()).
         VM.mockCall(
             CURVE_USDAT_USDC,
             abi.encodeWithSignature("price_oracle(uint256)", uint256(0)),
@@ -1898,13 +1898,16 @@ contract SaturnBackstopForkTest {
         VM.mockCall(
             CURVE_USDAT_USDC,
             abi.encodeWithSignature("get_dy(int128,int128,uint256)", int128(1), int128(0), uint256(1_000e6)),
+            abi.encode(uint256(950e6))
+        );
+        uint256 sharesBeforeSpotPump = backstop.previewDeposit(1_000_000e6);
+        VM.mockCall(
+            CURVE_USDAT_USDC,
+            abi.encodeWithSignature("get_dy(int128,int128,uint256)", int128(1), int128(0), uint256(1_000e6)),
             abi.encode(uint256(1_000e6))
         );
-        uint256 sharesAtSpotRecovery = backstop.previewDeposit(1_000_000e6);
-        uint256 discountedGross = backstop.grossAssets();
-        uint256 sharesIfPricedAtLaggingEma =
-            (1_000_000e6 * (backstop.totalSupply() + 1e6)) / (discountedGross + 1e6);
-        require(sharesAtSpotRecovery < sharesIfPricedAtLaggingEma, "passive EMA recovery allowed cheap JIT deposit");
+        uint256 sharesAfterSpotPump = backstop.previewDeposit(1_000_000e6);
+        require(sharesAfterSpotPump == sharesBeforeSpotPump, "H-1: flash-loan spot pump sandwiched previewDeposit()");
 
         uint256 totalBeforeFill = backstop.totalAssets();
         uint256 unvestedBeforeFill = backstop.unvestedProfit();
@@ -2008,7 +2011,126 @@ contract SaturnBackstopForkTest {
         VM.clearMockedCalls();
     }
 
-    // ============ Proof 30: Basic Safety Reverts ============
+    // ============ Exploit Regression #23 (Round-5 M-1, M-2 & L-1): Non-Starving Solver Timer, $0.30 Weekend DoS & Sole-LP maxRedeem ============
+
+    function testNonStarvingSolverTimerAndSmallSelfLiqWeekendSafeAndSoleLpMaxRedeem() external {
+        _seedBackstopVault(2_000_000e6);
+
+        // 1. M-1: Second >=$5k USDat arrival at t+1h55m MUST NOT reset the 2h solver priority window
+        VM.startPrank(SY_SUSDAT_DONOR);
+        IERC20(SUSDAT).transfer(QUEUE_SELLER, 25_000e18);
+        VM.stopPrank();
+        VM.startPrank(QUEUE_SELLER);
+        uint256 tid1 = IStakedUSDatVault(SUSDAT).requestRedeem(12_000e18, 0);
+        uint256 tid2 = IStakedUSDatVault(SUSDAT).requestRedeem(12_000e18, 0);
+        VM.stopPrank();
+        _processQueueTokenOnFork(tid1);
+        _processQueueTokenOnFork(tid2);
+
+        VM.startPrank(QUEUE_SELLER);
+        (bool ok1,) =
+            WITHDRAWAL_QUEUE.call(abi.encodeWithSignature("approve(address,uint256)", address(backstop), tid1));
+        require(ok1, "approve tid1 failed");
+        backstop.buyQueuedNft(tid1, 0);
+        VM.stopPrank();
+
+        // Advance 1h55m and arrive a second $12k Processed NFT -> must NOT reset priority timer!
+        VM.warp(block.timestamp + 115 minutes);
+        VM.startPrank(QUEUE_SELLER);
+        (bool ok2,) =
+            WITHDRAWAL_QUEUE.call(abi.encodeWithSignature("approve(address,uint256)", address(backstop), tid2));
+        require(ok2, "approve tid2 failed");
+        backstop.buyQueuedNft(tid2, 0);
+        VM.stopPrank();
+
+        // Advance just 6 more minutes (2h01m since first arrival, only 6m since second) -> Curve unwind MUST be open!
+        VM.warp(block.timestamp + 6 minutes);
+        uint256 curveOut = backstop.unwindUsdatViaCurve(5_000e6, 0);
+        require(curveOut > 4_990e6, "M-1: second USDat arrival starved unwindUsdatViaCurve()");
+
+        // 2. M-2: Full self-liquidation of 11 sUSDat (~$11) + 16 PT-sUSDat (~$14) (<5 bps of $2M vault)
+        //    MUST NOT brick weekend grossAssets() / deposit() / withdraw() during FeedDeviation() freeze!
+        address dust1 = address(0xD5001);
+        address dust2 = address(0xD5002);
+        uint128 sSus = _createLiquidatablePositionFor(dust1, MARKET_SUSDAT_USDC, 11e6);
+        uint128 sPt = _createLiquidatablePositionFor(dust2, MARKET_PT_SUSDAT_USDC, 15e6);
+        VM.startPrank(KEEPER);
+        backstop.liquidateToBackstop(
+            SaturnBackstopVault.BackstopLiquidationParams({
+                marketId: MARKET_SUSDAT_USDC,
+                borrower: dust1,
+                pendleMarket: address(0),
+                seizedAssets: 0,
+                repaidShares: sSus,
+                maxUsdcToDeploy: 20e6,
+                minUnderlyingOut: 0,
+                minVaultProfitUsdc: 0,
+                keeperRewardUsdc: 0,
+                maxBlock: block.number,
+                keeper: address(0),
+                holdPtToMaturity: false
+            })
+        );
+        backstop.liquidateToBackstop(
+            SaturnBackstopVault.BackstopLiquidationParams({
+                marketId: MARKET_PT_SUSDAT_USDC,
+                borrower: dust2,
+                pendleMarket: PENDLE_SUSDAT_MKT,
+                seizedAssets: 0,
+                repaidShares: sPt,
+                maxUsdcToDeploy: 25e6,
+                minUnderlyingOut: 0,
+                minVaultProfitUsdc: 0,
+                keeperRewardUsdc: 0,
+                maxBlock: block.number,
+                keeper: address(0),
+                holdPtToMaturity: true
+            })
+        );
+        VM.stopPrank();
+
+        VM.mockCall(STRCON_ORACLE, abi.encodeCall(ISTRConOracle.getPrice, ()), bytes(""));
+        uint256 navWeekend = backstop.grossAssets();
+        require(navWeekend > 1_990_000e6, "M-2: 11 sUSDat / 16 PT-sUSDat self-liq bricked weekend grossAssets()");
+        uint256 depShares = _seedBackstopVaultFor(JIT_ATTACKER, 10_000e6);
+        require(depShares > 0, "M-2: small self-liq bricked weekend deposit()");
+        VM.clearMockedCalls();
+
+        // 3. L-1: Sole seasoned LP calling redeem(maxRedeem(LP)) when liquidUsdc() < grossAssets() MUST succeed!
+        //    Mock live STRCON price across the synthetic +25h warp (avoids 24h API feed StalePrice() revert)
+        uint256 liveStrconPrice = ISTRConOracle(STRCON_ORACLE).getPrice();
+        VM.warp(block.timestamp + 25 hours);
+        VM.mockCall(STRCON_ORACLE, abi.encodeCall(ISTRConOracle.getPrice, ()), abi.encode(liveStrconPrice));
+        VM.startPrank(JIT_ATTACKER);
+        backstop.redeem(backstop.balanceOf(JIT_ATTACKER), JIT_ATTACKER, JIT_ATTACKER);
+        VM.stopPrank();
+        // Add a small fresh Processed NFT so unvestedProfit() > 0 while liquidUsdc() < grossAssets()
+        VM.startPrank(SY_SUSDAT_DONOR);
+        IERC20(SUSDAT).transfer(QUEUE_SELLER, 10_000e18);
+        VM.stopPrank();
+        VM.startPrank(QUEUE_SELLER);
+        uint256 tid3 = IStakedUSDatVault(SUSDAT).requestRedeem(10_000e18, 0);
+        VM.stopPrank();
+        _processQueueTokenOnFork(tid3);
+        VM.startPrank(QUEUE_SELLER);
+        (bool ok3,) =
+            WITHDRAWAL_QUEUE.call(abi.encodeWithSignature("approve(address,uint256)", address(backstop), tid3));
+        require(ok3, "approve tid3 failed");
+        backstop.buyQueuedNft(tid3, 0);
+        VM.stopPrank();
+
+        require(backstop.balanceOf(LP_1) == backstop.totalSupply(), "LP_1 not sole LP");
+        require(backstop.liquidUsdc() < backstop.grossAssets(), "expected partial illiquidity");
+        uint256 mr = backstop.maxRedeem(LP_1);
+        require(mr > 0, "expected positive maxRedeem");
+        VM.startPrank(LP_1);
+        uint256 redeemed = backstop.redeem(mr, LP_1, LP_1);
+        VM.stopPrank();
+        require(redeemed > 1_900_000e6, "L-1: sole seasoned LP redeem(maxRedeem) failed");
+        VM.clearMockedCalls();
+    }
+
+    // ============ Proof 31: Basic Safety Reverts ============
 
     function testBackstopSafetyReverts() external {
         VM.expectRevert(SaturnBackstopVault.BadCallback.selector);
