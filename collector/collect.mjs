@@ -317,6 +317,8 @@ async function collectVault(rpc, blockTag, blockTimestamp) {
         let oldestExecAgeHrs = null;
         let limitBlockedCount = 0;
         let limitBlockedShares = 0;
+        let inProgressCount = 0;
+        let inProgressUsdat = 0;
         let processedCount = 0;
         for (let start = 0; start < tokenIds.length; start += 25) {
           const slice = tokenIds.slice(start, start + 25);
@@ -325,6 +327,7 @@ async function collectVault(rpc, blockTag, blockTimestamp) {
           );
           for (const hex of batch) {
             const shares = toFloat(decodeUint(hex, 0), 18);
+            const usdatOwed = toFloat(decodeUint(hex, 1), 6);
             const reqTimestamp = Number(decodeUint(hex, 2));
             const minSharePrice = decodeUint(hex, 3);
             const status = Number(decodeUint(hex, 4));
@@ -341,7 +344,10 @@ async function collectVault(rpc, blockTag, blockTimestamp) {
                   if (ageHrs >= 24) execOver24hCount++;
                 }
               }
-            } else {
+            } else if (status === 2) {
+              inProgressCount++;
+              inProgressUsdat += usdatOwed > 0 ? usdatOwed : shares * toFloat(previewRedeemRaw, 6);
+            } else if (status === 3) {
               processedCount++;
             }
           }
@@ -355,6 +361,8 @@ async function collectVault(rpc, blockTag, blockTimestamp) {
           executableOver24hCount: execOver24hCount,
           limitBlockedPendingCount: limitBlockedCount,
           limitBlockedPendingUsdatUsd: Number((limitBlockedShares * netShareUsd).toFixed(2)),
+          inProgressCount,
+          inProgressUsdatUsd: Number(inProgressUsdat.toFixed(2)),
           processedUnclaimedCount: processedCount,
           liveNetRedeemSharePriceUsd: Number(netShareUsd.toFixed(6)),
         };

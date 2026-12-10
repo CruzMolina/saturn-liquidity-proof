@@ -247,10 +247,10 @@ contract SaturnBackstopVault {
     uint256 private constant PAR_FILL_FEE_BPS = 5;
     /// @notice Priority window giving 5 bps PYUSDx solvers first look at arrived USDat before Curve unwind opens.
     uint256 private constant SOLVER_PRIORITY_WINDOW = 2 hours;
-    /// @notice Hard peg cap above 1:1 par when sourcing USDT/AUSD from USDC during liquidations (25 bps).
-    uint256 private constant MAX_STABLE_SWAP_PREMIUM_BPS = 25;
-    /// @notice Max AMM slippage net of live redemptionFeeBps() below Pendle 900s TWAP for pre-maturity PT-sUSDat unwinds (60 bps).
-    uint256 private constant MAX_PT_SUSDAT_AMM_SLIPPAGE_BPS = 60;
+    /// @notice Hard peg cap above 1:1 par when sourcing USDT/AUSD from USDC during liquidations (10 bps).
+    uint256 private constant MAX_STABLE_SWAP_PREMIUM_BPS = 10;
+    /// @notice Max AMM slippage net of live redemptionFeeBps() below Pendle 900s TWAP for pre-maturity PT-sUSDat unwinds (35 bps).
+    uint256 private constant MAX_PT_SUSDAT_AMM_SLIPPAGE_BPS = 35;
     /// @notice Minimum non-zero PT remainder after partial settleHeldPt (blocks 1-wei slot-stranding).
     uint256 private constant MIN_PT_REMAINDER = 15e6;
     /// @notice Minimum sUSDat shares required by StakedUSDat.requestRedeem().
@@ -289,7 +289,8 @@ contract SaturnBackstopVault {
     uint256 private spotSusdatOldestTimestamp;
     uint256 private lastSpotQueueTimestamp;
     uint256 private lastUsdatArrivalTimestamp;
-    uint256 private lastInstantExitTimestamp;
+    uint256 public activeInstantExitNfts;
+    mapping(uint256 => bool) private isInstantExitNft;
 
     // ============ Vault Settlement Tracking ============
 
@@ -393,7 +394,7 @@ contract SaturnBackstopVault {
     }
 
     function _transferShares(address from, address to, uint256 amount) internal {
-        if (to == address(0)) revert InvalidReceiver();
+        if (to == address(0) || to == address(this)) revert InvalidReceiver();
         uint256 lastDep = lastDepositTimestamp[from];
         // Unconditionally block share transfers during full 24h seasoning so attackers cannot deposit while idle,
         // wait 1h, transfer to a fresh wallet, and bypass the 50% liquidation-reserve guard.
@@ -561,8 +562,10 @@ contract SaturnBackstopVault {
         uint256 totalSusdat = pendingShares + spotSusdat;
 
         // Enforce one shared combined 5 bps materiality cap across all STRC-oracle buckets (PT-sUSDat + pending + spot)
+        // Base denominator includes all STRC-independent assets (USDC + USDT + USDat + PT-USDat + Processed NFTs)
+        uint256 nonStrcBase = total + (usdatTotal != 0 ? _scaleUsdat(usdatTotal, _usdatEma()) : 0);
         uint256 combinedStrc = (trackedPtSusdat * 1e12) + totalSusdat;
-        uint256 strcDustCap = (total / 2_000) * 1e12;
+        uint256 strcDustCap = (nonStrcBase / 2_000) * 1e12;
         uint256 minFloor = trackedPtSusdat != 0 ? MIN_PT_REMAINDER * 1e12 : MIN_SPOT_QUEUE_SHARES;
         if (strcDustCap < minFloor) strcDustCap = minFloor;
         bool strcSoftFail = combinedStrc < strcDustCap;
@@ -645,7 +648,7 @@ contract SaturnBackstopVault {
         uint256 poolCash = IERC20(USDC).balanceOf(AAVE_ETH_USDC);
         uint256 avail = idle + (aBal < poolCash ? aBal : poolCash);
         if (
-            block.timestamp >= lastInstantExitTimestamp + PROFIT_VESTING_PERIOD
+            activeInstantExitNfts == 0
                 && (lastDep == 0 || block.timestamp >= lastDep + PROFIT_VESTING_PERIOD)
         ) return avail;
         uint256 nav = grossAssets();
@@ -762,7 +765,7 @@ contract SaturnBackstopVault {
     }
 
     function _finishExit(address owner, address receiver, uint256 assets, uint256 shares) internal {
-        if (receiver == address(0)) revert InvalidReceiver();
+        if (receiver == address(0) || receiver == address(this)) revert InvalidReceiver();
         _requireUnlocked(owner);
         uint256 avail = liquidUsdc();
         if (assets > avail) revert InsufficientLiquidUsdc(assets, avail);
@@ -775,7 +778,7 @@ contract SaturnBackstopVault {
     function _enforceWithdrawalReserve(address owner, uint256 assets) internal view {
         uint256 lastDep = lastDepositTimestamp[owner];
         if (
-            block.timestamp >= lastInstantExitTimestamp + PROFIT_VESTING_PERIOD
+            activeInstantExitNfts == 0
                 && (lastDep == 0 || block.timestamp >= lastDep + PROFIT_VESTING_PERIOD)
         ) return;
         uint256 navBefore = grossAssets();
@@ -927,17 +930,9 @@ contract SaturnBackstopVault {
             _withdrawUsdcTo(params.keeperRewardUsdc, params.keeper);
         }
 
-        // Opportunistically sweep tracked USDT change (> $1) back to USDC only when 3pool is within 25 bps
+        // Opportunistically sweep tracked USDT change (> $1) back to USDC when 3pool is within 10 bps
         if (mp.loanToken == USDT) {
-            uint256 usdtChange = trackedUsdt;
-            if (usdtChange > 1e6) {
-                uint256 minOut = (usdtChange * (BPS - 25)) / BPS;
-                if (ICurve3PoolQuote(CURVE_3POOL).get_dy(2, 1, usdtChange) >= minOut) {
-                    trackedUsdt = 0;
-                    _approve(USDT, CURVE_3POOL, usdtChange);
-                    ICurve3Pool(CURVE_3POOL).exchange(2, 1, usdtChange, minOut);
-                }
-            }
+            _sweepTrackedUsdt();
         }
 
         // Re-park any idle USDC dust back into Aave v3 (gracefully stays idle if Aave supply cap is full)
@@ -1065,9 +1060,6 @@ contract SaturnBackstopVault {
         if (projectedUtilBps > maxUtil) {
             revert UtilizationLimitExceeded(projectedUtilBps, maxUtil);
         }
-        // Enforce 24h reserve-guard window after any instant-exit NFT purchase so a seasoned whale cannot sell a
-        // Requested NFT in block N and drain all remaining liquidity in block N+1, stranding honest LPs above 50% util.
-        lastInstantExitTimestamp = block.timestamp;
 
         if (status == uint8(IWithdrawalQueue.RequestStatus.Requested)) {
             // Reserve 48 of 64 NFT slots strictly for Morpho liquidations
@@ -1081,8 +1073,11 @@ contract SaturnBackstopVault {
             if (claimed < netClaimUsdat) revert InsufficientOutput(claimed, netClaimUsdat);
             _creditTrackedUsdat(claimed);
         } else {
-            // Clear seller's limit price to 0 so STRC drawdowns can never brick settlement
+            // Clear seller's limit price to 0 so STRC drawdowns can never brick settlement, and keep the 50%
+            // reserve guard active until this Requested instant-exit NFT actually settles (blocks M-3 & M-4).
             IWithdrawalQueue(WITHDRAWAL_QUEUE).updateMinSharePrice(tokenId, 0);
+            isInstantExitNft[tokenId] = true;
+            ++activeInstantExitNfts;
             _trackNft(tokenId);
         }
 
@@ -1241,7 +1236,10 @@ contract SaturnBackstopVault {
         if (lastUsdatArrivalTimestamp != 0 && block.timestamp < unlockAt) {
             revert SolverPriorityActive(unlockAt);
         }
-        uint256 minAllowed = (usdatAmount * (BPS - MAX_CURVE_UNWIND_DISCOUNT_BPS)) / BPS;
+        // Anchor Curve unwind to max(par - 15 bps, EMA - 5 bps) to block flash-loan self-sandwich extraction
+        uint256 parFloor = (usdatAmount * (BPS - MAX_CURVE_UNWIND_DISCOUNT_BPS)) / BPS;
+        uint256 emaFloor = (_scaleUsdat(usdatAmount, _usdatEma()) * (BPS - PAR_FILL_FEE_BPS)) / BPS;
+        uint256 minAllowed = parFloor > emaFloor ? parFloor : emaFloor;
         uint256 floorOut = minUsdcOut > minAllowed ? minUsdcOut : minAllowed;
 
         trackedUsdat -= usdatAmount;
@@ -1273,7 +1271,27 @@ contract SaturnBackstopVault {
         emit UsdatFilledForUsdc(msg.sender, usdatAmount, usdcIn);
     }
 
+    /// @notice Permissionlessly sweeps any tracked USDT change (> $1) back to USDC via Curve 3pool when within 10 bps.
+    function sweepTrackedUsdt() external nonReentrant returns (uint256 usdtSwept) {
+        usdtSwept = _sweepTrackedUsdt();
+        if (usdtSwept != 0) _trySupplyToAave(_bal(USDC));
+    }
+
     // ============ Internal Helpers ============
+
+    function _sweepTrackedUsdt() internal returns (uint256 usdtChange) {
+        usdtChange = trackedUsdt;
+        if (usdtChange > 1e6) {
+            uint256 minOut = (usdtChange * (BPS - MAX_STABLE_SWAP_PREMIUM_BPS)) / BPS;
+            if (ICurve3PoolQuote(CURVE_3POOL).get_dy(2, 1, usdtChange) >= minOut) {
+                trackedUsdt = 0;
+                _approve(USDT, CURVE_3POOL, usdtChange);
+                ICurve3Pool(CURVE_3POOL).exchange(2, 1, usdtChange, minOut);
+                return usdtChange;
+            }
+        }
+        return 0;
+    }
 
     function _creditTrackedUsdat(uint256 amount) internal {
         uint256 prev = trackedUsdat;
@@ -1496,6 +1514,10 @@ contract SaturnBackstopVault {
         }
         activeTokenIds.pop();
         delete activeTokenIndexPlusOne[tokenId];
+        if (isInstantExitNft[tokenId]) {
+            delete isInstantExitNft[tokenId];
+            --activeInstantExitNfts;
+        }
     }
 
     function _safeTransferFrom(address token, address from, address to, uint256 amount) internal {

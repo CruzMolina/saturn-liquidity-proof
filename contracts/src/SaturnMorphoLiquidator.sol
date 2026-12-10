@@ -403,7 +403,7 @@ contract SaturnMorphoLiquidator {
             encoded
         );
 
-        expectedCallbackHash = bytes32(0);
+        if (expectedCallbackHash != bytes32(0)) revert BadCallback();
 
         uint256 endingLoanBal = IERC20(mp.loanToken).balanceOf(address(this));
         profit = endingLoanBal - startingLoanBal;

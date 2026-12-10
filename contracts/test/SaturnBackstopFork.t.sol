@@ -2187,10 +2187,167 @@ contract SaturnBackstopForkTest {
         VM.expectPartialRevert(SaturnBackstopVault.UtilizationLimitExceeded.selector);
         backstop.redeem(whaleShares, JIT_ATTACKER, JIT_ATTACKER);
 
-        // Honest withdrawal that preserves the 50% reserve cap still succeeds during the 24h window
+        // Round-8 M-4: Even after 48 hours (>24h vesting) while the Requested NFT is STILL unsettled,
+        // the reserve guard MUST remain active (`activeInstantExitNfts == 1`)!
+        VM.warp(block.timestamp + 48 hours);
+        require(backstop.activeInstantExitNfts() == 1, "expected activeInstantExitNfts == 1");
+        VM.expectPartialRevert(SaturnBackstopVault.UtilizationLimitExceeded.selector);
+        backstop.redeem(whaleShares, JIT_ATTACKER, JIT_ATTACKER);
+
+        // Honest withdrawal that preserves the 50% reserve cap still succeeds while the Requested NFT settles
         uint256 maxAllowed = backstop.maxRedeem(JIT_ATTACKER);
         require(maxAllowed > 0 && maxAllowed < whaleShares, "expected partial reserve-safe maxRedeem");
         VM.stopPrank();
+
+        // Once Saturn processes the Requested NFT and claimProcessedNft() settles it, activeInstantExitNfts drops to 0
+        _processQueueTokenOnFork(whaleNft);
+        backstop.claimProcessedNft(whaleNft);
+        require(backstop.activeInstantExitNfts() == 0, "expected activeInstantExitNfts == 0 after claim");
+        VM.clearMockedCalls();
+    }
+
+    // ============ Exploit Regression #27 (Round-8 M-1, M-3, L-1, I-4): Processed NFT No-Freeze, Full Non-STRC Dust Cap & EMA Curve Floor ============
+
+    function testProcessedNftNoFreezeAndFullNonStrcDustCapAndEmaCurveFloor() external {
+        _seedBackstopVault(2_000_000e6);
+
+        // 1. Vault deploys $900k into held PT-USDat (45% util, STRC-independent) + acquires ~$700 spot sUSDat (3.5 bps of $2M)
+        address ptWhale = address(0xB8001);
+        uint128 ptSh = _createLiquidatablePositionFor(ptWhale, MARKET_PT_USDAT_USDC, 900_000e6);
+        address susTiny = address(0xB8002);
+        uint128 susSh = _createLiquidatablePositionFor(susTiny, MARKET_SUSDAT_USDC, 700e6);
+        VM.startPrank(KEEPER);
+        backstop.liquidateToBackstop(
+            SaturnBackstopVault.BackstopLiquidationParams({
+                marketId: MARKET_PT_USDAT_USDC,
+                borrower: ptWhale,
+                pendleMarket: PENDLE_USDAT_MKT,
+                seizedAssets: 0,
+                repaidShares: ptSh,
+                maxUsdcToDeploy: 905_000e6,
+                minUnderlyingOut: 0,
+                minVaultProfitUsdc: 1_000e6,
+                keeperRewardUsdc: 0,
+                maxBlock: block.number,
+                keeper: address(0),
+                holdPtToMaturity: true
+            })
+        );
+        backstop.liquidateToBackstop(
+            SaturnBackstopVault.BackstopLiquidationParams({
+                marketId: MARKET_SUSDAT_USDC,
+                borrower: susTiny,
+                pendleMarket: address(0),
+                seizedAssets: 0,
+                repaidShares: susSh,
+                maxUsdcToDeploy: 710e6,
+                minUnderlyingOut: 0,
+                minVaultProfitUsdc: 0,
+                keeperRewardUsdc: 0,
+                maxBlock: block.number,
+                keeper: address(0),
+                holdPtToMaturity: false
+            })
+        );
+        VM.stopPrank();
+
+        // 2. Round-8 L-1: Freeze STRConPriceOracle -> $700 spot sUSDat is 3.5 bps of $2M non-STRC TVL (< 5 bps = $1,000),
+        //    even though liquidUsdc() alone is ~$1.1M (5 bps = $550). grossAssets() & withdraw() MUST stay live!
+        uint256 liveStrcon = ISTRConOracle(STRCON_ORACLE).getPrice();
+        VM.warp(block.timestamp + 25 hours);
+        VM.mockCall(STRCON_ORACLE, abi.encodeCall(ISTRConOracle.getPrice, ()), bytes(""));
+        uint256 navWeekend = backstop.grossAssets();
+        require(navWeekend > 1_990_000e6, "L-1: PT-USDat deployment shrank strcDustCap and bricked weekend grossAssets()");
+        VM.clearMockedCalls();
+        VM.mockCall(STRCON_ORACLE, abi.encodeCall(ISTRConOracle.getPrice, ()), abi.encode(liveStrcon));
+
+        // 3. Round-8 M-3: Attacker sells a $5k Processed NFT and immediately calls fillUsdatForUsdc($5k) ($17.50 grief attempt).
+        //    activeInstantExitNfts MUST stay 0, and seasoned LP_1 MUST NOT have their liquid USDC frozen!
+        VM.startPrank(SY_SUSDAT_DONOR);
+        IERC20(SUSDAT).transfer(QUEUE_SELLER, 6_000e18);
+        VM.stopPrank();
+        VM.startPrank(QUEUE_SELLER);
+        uint256 procId = IStakedUSDatVault(SUSDAT).requestRedeem(6_000e18, 0);
+        VM.stopPrank();
+        _processQueueTokenOnFork(procId);
+
+        VM.startPrank(QUEUE_SELLER);
+        (bool okP,) =
+            WITHDRAWAL_QUEUE.call(abi.encodeWithSignature("approve(address,uint256)", address(backstop), procId));
+        require(okP, "approve procId failed");
+        backstop.buyQueuedNft(procId, 0);
+        VM.stopPrank();
+        require(backstop.activeInstantExitNfts() == 0, "M-3: Processed NFT incremented activeInstantExitNfts");
+
+        // LP_1 is seasoned (>24h) and can freely withdraw >$500k of liquid USDC (would have been capped at ~$200k under M-3!)
+        VM.startPrank(LP_1);
+        uint256 lpOut = backstop.withdraw(500_000e6, LP_1, LP_1);
+        require(lpOut > 0, "M-3: Processed NFT froze seasoned LP liquid USDC");
+
+        // 4. Round-8 I-4: address(backstop) rejected as receiver on withdraw() and transfer()
+        VM.expectRevert(SaturnBackstopVault.InvalidReceiver.selector);
+        backstop.withdraw(1_000e6, address(backstop), LP_1);
+        VM.expectRevert(SaturnBackstopVault.InvalidReceiver.selector);
+        backstop.transfer(address(backstop), 1_000e6);
+        VM.stopPrank();
+
+        // 5. Round-8 M-1: EMA-anchored Curve unwind floor (EMA - 5 bps) blocks 8 bps self-sandwich when EMA == $1.00
+        VM.warp(block.timestamp + 3 hours);
+        VM.mockCall(
+            CURVE_USDAT_USDC,
+            abi.encodeWithSignature("price_oracle(uint256)", uint256(0)),
+            abi.encode(uint256(1e18))
+        );
+        // Match exact floorOut == $4,997.50 (EMA - 5 bps): if floorOut fell back to par - 15 bps ($4,992.50),
+        // live Curve would execute instead of matching this exact-calldata mock and reverting InsufficientOutput.
+        VM.mockCall(
+            CURVE_USDAT_USDC,
+            abi.encodeWithSignature("exchange(int128,int128,uint256,uint256)", int128(1), int128(0), uint256(5_000e6), uint256(4_997_500_000)),
+            abi.encode(uint256(0))
+        );
+        VM.expectPartialRevert(SaturnBackstopVault.InsufficientOutput.selector);
+        backstop.unwindUsdatViaCurve(5_000e6, 0);
+        VM.clearMockedCalls();
+    }
+
+    // ============ Exploit Regression #28 (Round-8 I-5 & L-3): Post-Maturity PT-sUSDat Redemption & Standalone USDT Sweep ============
+
+    function testPostMaturityPtSusdatRedeemAndSweepTrackedUsdt() external {
+        _seedBackstopVault(2_000_000e6);
+        uint256 liveStrcon = ISTRConOracle(STRCON_ORACLE).getPrice();
+
+        uint128 ptSh = _createLiquidatablePosition(MARKET_PT_SUSDAT_USDC, 100_000e6);
+        VM.startPrank(KEEPER);
+        (uint256 seizedPt,,,,) = backstop.liquidateToBackstop(
+            SaturnBackstopVault.BackstopLiquidationParams({
+                marketId: MARKET_PT_SUSDAT_USDC,
+                borrower: BORROWER,
+                pendleMarket: PENDLE_SUSDAT_MKT,
+                seizedAssets: 0,
+                repaidShares: ptSh,
+                maxUsdcToDeploy: 105_000e6,
+                minUnderlyingOut: 0,
+                minVaultProfitUsdc: 500e6,
+                keeperRewardUsdc: 0,
+                maxBlock: block.number,
+                keeper: address(0),
+                holdPtToMaturity: true
+            })
+        );
+        VM.stopPrank();
+        require(seizedPt > 100_000e6, "expected >100k seized PT-sUSDat");
+
+        // Warp past Jan 14, 2027 expiry (mocking STRC oracle across synthetic warp) and settle PT-sUSDat via redeemPyToToken()
+        (bool expOk, bytes memory expData) = PENDLE_SUSDAT_MKT.staticcall(abi.encodeWithSignature("expiry()"));
+        require(expOk, "expiry read failed");
+        uint256 expiry = abi.decode(expData, (uint256));
+        VM.warp(expiry + 1 hours);
+        VM.mockCall(STRCON_ORACLE, abi.encodeCall(ISTRConOracle.getPrice, ()), abi.encode(liveStrcon));
+
+        (uint256 susdatGot,) = backstop.settleHeldPt(PENDLE_SUSDAT_MKT, type(uint256).max, 0);
+        require(susdatGot > 90_000e18, "post-maturity PT-sUSDat redeemPyToToken failed");
+        require(backstop.activePtCount() == 0, "PT-sUSDat slot not cleared");
+        require(backstop.sweepTrackedUsdt() == 0, "expected 0 swept when trackedUsdt == 0");
         VM.clearMockedCalls();
     }
 

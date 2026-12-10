@@ -32,6 +32,7 @@ export const SELECTORS = {
   price: "0xa035b1fe",
   market: "0x5c60e39a",
   position: "0x93c52062",
+  rateAtTarget: "0x01977b57",
   getSmartLendingEntireData: "0xe2e6c90b",
   quoteExactInputSingle: "0xc6a5026a",
   previewRedeem: "0x4cdad506",

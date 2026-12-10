@@ -1,8 +1,9 @@
 // Fast read-only permissionless liquidation opportunity scanner for ALL 6 Saturn Morpho Blue markets
 // (sUSDat/USDC, sUSDat/USDT, sUSDat/AUSD, PT-sUSDat/USDC, PT-USDat/USDC, PT-USDat/USDT).
-// Zero private keys, zero broadcasts. Decoupled from full dashboard collectSnapshot() (no 122-NFT queue audits):
-// discovers at-risk borrowers via per-market Morpho GraphQL and verifies EXACT on-chain HF directly from
-// IMorpho.position(id, borrower) + IMorpho.market(id) + IMorphoOracle.price() on the latest Ethereum block.
+// Zero private keys, zero broadcasts. Decoupled from full dashboard collectSnapshot() (no 120-NFT queue audits):
+// discovers active borrowers via per-market Morpho GraphQL (without HF pre-filtering so gap-open liquidations
+// aren't dropped), accrues Morpho AdaptiveCurveIRM interest locally over (blockTimestamp - lastUpdate), and
+// verifies EXACT on-chain HF directly from IMorpho.position(id, borrower) + IMorphoOracle.price().
 
 import {
   RpcClient,
@@ -16,13 +17,15 @@ import {
 import { ADDRESSES, CURATED_MORPHO_MARKETS, collectOracle } from "../collector/collect.mjs";
 
 const WATCH_HF_THRESHOLD = Number(process.env.WATCH_HF || "1.15");
+const MAX_VERIFY_PER_MARKET = Number(process.env.MAX_VERIFY_PER_MARKET || "35");
 const MORPHO_GQL = "https://api.morpho.org/graphql";
+const ADAPTIVE_CURVE_IRM = "0x870aC11D48B15DB9a138Cf899d20F13F79Ba00BC";
 
 async function fetchCandidateBorrowers(marketIds) {
   const query = `
-    query ($key: String!) {
+    query ($key: String!, $first: Int!) {
       marketPositions(
-        first: 50
+        first: $first
         where: { chainId_in: [1], marketUniqueKey_in: [$key], borrowShares_gte: 1 }
         orderBy: HealthFactor
         orderDirection: Asc
@@ -30,7 +33,7 @@ async function fetchCandidateBorrowers(marketIds) {
         items {
           healthFactor
           user { address }
-          state { borrowAssetsUsd borrowShares collateral }
+          state { borrowAssetsUsd }
         }
       }
     }
@@ -42,20 +45,18 @@ async function fetchCandidateBorrowers(marketIds) {
         const res = await fetch(MORPHO_GQL, {
           method: "POST",
           headers: { "content-type": "application/json" },
-          body: JSON.stringify({ query, variables: { key: marketId } }),
+          body: JSON.stringify({ query, variables: { key: marketId, first: MAX_VERIFY_PER_MARKET } }),
           signal: AbortSignal.timeout(10000),
         });
         if (!res.ok) return;
         const json = await res.json();
         const rows = [];
         for (const item of json?.data?.marketPositions?.items || []) {
-          const hf = Number(item.healthFactor);
           const borrowUsd = Number(item.state?.borrowAssetsUsd || 0);
-          if (!Number.isFinite(hf) || hf > WATCH_HF_THRESHOLD + 0.05 || borrowUsd < 100) continue;
-          if (!item.user?.address) continue;
+          if (!item.user?.address || borrowUsd < 100) continue;
           rows.push({
             borrower: item.user.address,
-            gqlHealthFactor: hf,
+            gqlHealthFactor: Number(item.healthFactor),
             gqlBorrowUsd: borrowUsd,
           });
         }
@@ -68,13 +69,27 @@ async function fetchCandidateBorrowers(marketIds) {
   return byMarket;
 }
 
+function accrueBorrowAssets({ totalSupplyAssets, totalBorrowAssets, lastUpdate, blockTimestamp, rateAtTargetRaw }) {
+  const elapsed = blockTimestamp > lastUpdate ? blockTimestamp - lastUpdate : 0;
+  if (elapsed === 0 || totalBorrowAssets === 0n || totalSupplyAssets === 0n || rateAtTargetRaw === 0n) {
+    return totalBorrowAssets;
+  }
+  const u = Math.min(1.0, Number(totalBorrowAssets) / Number(totalSupplyAssets));
+  const err = u > 0.9 ? (u - 0.9) / 0.1 : (u - 0.9) / 0.9;
+  const coeff = u > 0.9 ? 3.0 : 0.75;
+  const rPerSec = (Number(rateAtTargetRaw) / 1e18) * (1 + coeff * err);
+  if (!Number.isFinite(rPerSec) || rPerSec <= 0) return totalBorrowAssets;
+  const growthFactor = Math.exp(rPerSec * elapsed);
+  const accrued = BigInt(Math.ceil(Number(totalBorrowAssets) * growthFactor));
+  return accrued > totalBorrowAssets ? accrued : totalBorrowAssets;
+}
+
 function calcOnchainHf({ collateralRaw, borrowSharesRaw, totalBorrowAssetsRaw, totalBorrowSharesRaw, oraclePriceRaw, lltv }) {
   if (borrowSharesRaw === 0n || totalBorrowSharesRaw === 0n || oraclePriceRaw === 0n) {
     return { debtRaw: 0n, hf: Infinity };
   }
   const debtRaw = (borrowSharesRaw * totalBorrowAssetsRaw + totalBorrowSharesRaw - 1n) / totalBorrowSharesRaw;
   if (debtRaw === 0n) return { debtRaw: 0n, hf: Infinity };
-  // Morpho Blue: maxBorrow = (collateral * oraclePrice / 1e36) * lltv
   const collatInLoanRaw = (collateralRaw * oraclePriceRaw) / 10n ** 36n;
   const maxBorrowScaled = Number(collatInLoanRaw) * lltv;
   const hf = maxBorrowScaled / Number(debtRaw);
@@ -95,21 +110,31 @@ async function runOnce(rpc) {
     rpc.ethCall(ADDRESSES.CURVE_USDAT_USDC, SELECTORS.balances + padUint(0), blockTag),
     Promise.all(
       CURATED_MORPHO_MARKETS.map(async (cfg) => {
-        const [mktHex, oracleRes] = await Promise.all([
+        const [mktHex, oracleRes, rateRes] = await Promise.all([
           rpc.ethCall(ADDRESSES.MORPHO, SELECTORS.market + padBytes32(cfg.id), blockTag),
           rpc.tryEthCall(cfg.oracleAddress, SELECTORS.price, blockTag),
+          rpc.tryEthCall(ADAPTIVE_CURVE_IRM, SELECTORS.rateAtTarget + padBytes32(cfg.id), blockTag),
         ]);
         const totalSupplyAssets = decodeUint(mktHex, 0);
-        const totalBorrowAssets = decodeUint(mktHex, 2);
+        const totalBorrowAssetsRaw = decodeUint(mktHex, 2);
         const totalBorrowShares = decodeUint(mktHex, 3);
+        const lastUpdate = Number(decodeUint(mktHex, 4));
+        const rateAtTargetRaw = rateRes.ok ? decodeUint(rateRes.result) : 0n;
+        const accruedBorrowAssets = accrueBorrowAssets({
+          totalSupplyAssets,
+          totalBorrowAssets: totalBorrowAssetsRaw,
+          lastUpdate,
+          blockTimestamp,
+          rateAtTargetRaw,
+        });
         const oraclePriceRaw = oracleRes.ok ? decodeUint(oracleRes.result) : 0n;
         const priceScale = 36 + cfg.loanDecimals - cfg.collateralDecimals;
         const oraclePriceUsd = oracleRes.ok ? toFloat(oraclePriceRaw, priceScale) : null;
         return {
           cfg,
           supplyUsd: toFloat(totalSupplyAssets, cfg.loanDecimals),
-          borrowUsd: toFloat(totalBorrowAssets, cfg.loanDecimals),
-          totalBorrowAssets,
+          borrowUsd: toFloat(accruedBorrowAssets, cfg.loanDecimals),
+          totalBorrowAssets: accruedBorrowAssets,
           totalBorrowShares,
           oracleLive: oracleRes.ok,
           oraclePriceRaw,
@@ -123,11 +148,11 @@ async function runOnce(rpc) {
   const susUsdcBal = toFloat(decodeUint(susCurveUsdcHex), 6);
   const usdUsdcBal = toFloat(decodeUint(usdCurveUsdcHex), 6);
 
-  // Verify EVERY candidate borrower's exact on-chain position(id, borrower) at blockTag
+  // Verify ALL discovered candidate borrowers' exact on-chain position(id, borrower) at blockTag
   const verifiedByMarket = new Map();
   await Promise.all(
     marketStates.map(async (st) => {
-      const cands = (candidatesByMarket.get(st.cfg.id.toLowerCase()) || []).slice(0, 10);
+      const cands = candidatesByMarket.get(st.cfg.id.toLowerCase()) || [];
       if (cands.length === 0 || !st.oracleLive) return;
       const verified = await Promise.all(
         cands.map(async (c) => {
@@ -165,7 +190,7 @@ async function runOnce(rpc) {
   const elapsedMs = Date.now() - tStart;
   const ts = new Date().toISOString();
   console.log(
-    `\n[${ts}] Block #${blockNumber} (${elapsedMs}ms direct RPC) | Oracle: ${oracle.statusText} (${oracle.deviationBps}/${oracle.deviationLimitBps} bps)`
+    `\n[${ts}] Block #${blockNumber} (${elapsedMs}ms direct RPC + IRM accrual) | Oracle: ${oracle.statusText} (${oracle.deviationBps}/${oracle.deviationLimitBps} bps)`
   );
   console.log(
     `Curve sUSDat/USDC: $${Math.round(susUsdcBal).toLocaleString()} USDC | Curve USDat/USDC: $${Math.round(usdUsdcBal).toLocaleString()} USDC`
@@ -190,7 +215,7 @@ async function runOnce(rpc) {
     );
 
     for (const t of targets.slice(0, 3)) {
-      const drift = Math.abs(t.onchainHf - t.gqlHf) >= 0.002 ? ` (gql ${t.gqlHf.toFixed(4)})` : "";
+      const drift = Number.isFinite(t.gqlHf) && Math.abs(t.onchainHf - t.gqlHf) >= 0.002 ? ` (gql ${t.gqlHf.toFixed(4)})` : "";
       console.log(
         `      ↳ borrower=${t.borrower} | onchainHF=${t.onchainHf.toFixed(4)}${drift} | debt=$${Math.round(t.debtUsd).toLocaleString()} | borrowShares=${t.borrowShares}`
       );
