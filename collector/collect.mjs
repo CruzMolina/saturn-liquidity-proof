@@ -614,7 +614,7 @@ async function collectPendleEntryQuotes(rpc, cfg, sharePriceUsd, blockTag) {
   if (!refQ.ok || refQ.ptOutRaw === 0n) return [];
   const refPtPerUsd = toFloat(refQ.ptOutRaw, 6) / 1000;
 
-  const sizes = [25_000, 100_000, 250_000, 500_000];
+  const sizes = [25_000, 50_000, 100_000, 150_000, 200_000, 250_000];
   const quotes = await Promise.all(
     sizes.map(async (sz) => {
       const inRaw = BigInt(Math.round((sz / unitUsd) * 1e6)) * (underDec === 18 ? 10n ** 12n : 1n);

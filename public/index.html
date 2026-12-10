@@ -1289,7 +1289,7 @@
         yieldHint = `Live Pendle PT-sUSDat implied APY (fixed in sUSDat shares to ${m.ptExpiry?.slice(0, 10) || "expiry"} — STRC MTM risk applies)`;
       } else if (m.collateralKind === "PT-USDat" && pUsd) {
         defYield = pUsd.impliedApyPct;
-        yieldHint = `Live Pendle PT-USDat implied APY (1:1 USDat at ${m.ptExpiry?.slice(0, 10) || "expiry"}; 15bp PT entry estimate)`;
+        yieldHint = `Live Pendle PT-USDat implied APY (1:1 USDat at ${m.ptExpiry?.slice(0, 10) || "expiry"}; live PendleRouterStatic AMM entry/exit quotes)`;
       }
 
       // Sync exit mode buttons cleanly (default PTs to maturity-hold -> Curve so breakeven reflects real PT strategy)
@@ -1315,8 +1315,12 @@
             for (const cand of [clampedDefault, 25000, 15000]) {
               if (cand > clampedDefault) continue;
               const col = cand * levNow;
+              const entryBps =
+                m.pendleEntryQuotes && m.pendleEntryQuotes.length > 0
+                  ? interpolateSlippageBps(m.pendleEntryQuotes, col)
+                  : 15;
               const slip = interpolateSlippageBps(SNAP.pools.curveUsdatUsdc.quotes, col);
-              const be = ((col * (15 + slip)) / 10000 / ((cand * netApyEst) / 100)) * 365;
+              const be = ((col * (entryBps + slip)) / 10000 / ((cand * netApyEst) / 100)) * 365;
               clampedDefault = cand;
               if (be <= m.daysToExpiry) break;
             }
