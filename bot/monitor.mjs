@@ -10,10 +10,10 @@ const MORPHO_GQL = "https://api.morpho.org/graphql";
 
 async function fetchAtRiskBorrowers(marketIds) {
   const query = `
-    query ($keys: [String!]) {
+    query ($key: String!) {
       marketPositions(
-        first: 200
-        where: { chainId_in: [1], marketUniqueKey_in: $keys, borrowShares_gte: 1 }
+        first: 50
+        where: { chainId_in: [1], marketUniqueKey_in: [$key], borrowShares_gte: 1 }
         orderBy: HealthFactor
         orderDirection: Asc
       ) {
@@ -26,34 +26,37 @@ async function fetchAtRiskBorrowers(marketIds) {
       }
     }
   `;
-  try {
-    const res = await fetch(MORPHO_GQL, {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({ query, variables: { keys: marketIds } }),
-    });
-    if (!res.ok) return new Map();
-    const json = await res.json();
-    const byMarket = new Map();
-    for (const item of json?.data?.marketPositions?.items || []) {
-      const hf = Number(item.healthFactor);
-      const borrowUsd = Number(item.state?.borrowAssetsUsd || 0);
-      if (!Number.isFinite(hf) || hf > WATCH_HF_THRESHOLD || borrowUsd < 100) continue;
-      const key = item.market?.marketId?.toLowerCase();
-      if (!key) continue;
-      if (!byMarket.has(key)) byMarket.set(key, []);
-      byMarket.get(key).push({
-        borrower: item.user?.address,
-        healthFactor: hf,
-        borrowUsd,
-        borrowShares: String(item.state?.borrowShares || "0"),
-        collateral: String(item.state?.collateral || "0"),
-      });
-    }
-    return byMarket;
-  } catch {
-    return new Map();
-  }
+  const byMarket = new Map();
+  await Promise.all(
+    marketIds.map(async (marketId) => {
+      try {
+        const res = await fetch(MORPHO_GQL, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ query, variables: { key: marketId } }),
+        });
+        if (!res.ok) return;
+        const json = await res.json();
+        const rows = [];
+        for (const item of json?.data?.marketPositions?.items || []) {
+          const hf = Number(item.healthFactor);
+          const borrowUsd = Number(item.state?.borrowAssetsUsd || 0);
+          if (!Number.isFinite(hf) || hf > WATCH_HF_THRESHOLD || borrowUsd < 100) continue;
+          rows.push({
+            borrower: item.user?.address,
+            healthFactor: hf,
+            borrowUsd,
+            borrowShares: String(item.state?.borrowShares || "0"),
+            collateral: String(item.state?.collateral || "0"),
+          });
+        }
+        if (rows.length > 0) byMarket.set(marketId.toLowerCase(), rows);
+      } catch {
+        // ignore per-market API error
+      }
+    })
+  );
+  return byMarket;
 }
 
 async function runOnce() {
@@ -93,7 +96,9 @@ async function runOnce() {
     for (const t of targets.slice(0, 3)) {
       const capUsd = m.optimalProfitChunkUsd || m.maxSingleTxClearUsd;
       const recChunkUsd = capUsd ? Math.min(t.borrowUsd, capUsd) : t.borrowUsd;
-      const chunkKind = m.optimalProfitChunkUsd ? "optProfitChunk" : "max1TxChunk";
+      const chunkKind = m.optimalProfitChunkUsd
+        ? `optProfitChunk${m.optimalChunkProfitUsd ? ` (+$${Math.round(m.optimalChunkProfitUsd).toLocaleString()})` : ""}`
+        : "max1TxChunk";
       console.log(
         `      ↳ borrower=${t.borrower} | HF=${t.healthFactor.toFixed(4)} | debt=$${Math.round(t.borrowUsd).toLocaleString()} | borrowShares=${t.borrowShares} | ${chunkKind}≈$${Math.round(recChunkUsd).toLocaleString()}`
       );

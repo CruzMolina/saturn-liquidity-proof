@@ -566,12 +566,12 @@ async function quotePtEndToEnd(rpc, cfg, ptRawBigInt, blockTag) {
   };
 }
 
-// Fast 6-step binary search for max profitable 1-tx PT liquidation (light on Pendle API)
+// 9-step binary search (~$930 precision) for max profitable 1-tx PT liquidation
 async function findMaxPtLiquidationUsd(rpc, cfg, oraclePriceRaw, blockTag) {
   let lo = 25_000;
   let hi = 500_000;
   let best = 0;
-  for (let i = 0; i < 6; i++) {
+  for (let i = 0; i < 9; i++) {
     const mid = Math.floor((lo + hi) / 2);
     try {
       const seizedPt = calcSeizedBaseUnits(mid, oraclePriceRaw, cfg.lltv);
@@ -587,6 +587,37 @@ async function findMaxPtLiquidationUsd(rpc, cfg, oraclePriceRaw, blockTag) {
     }
   }
   return best;
+}
+
+async function findOptimalPtLiquidationChunk(rpc, cfg, oraclePriceRaw, maxClearUsd, blockTag) {
+  if (!maxClearUsd || maxClearUsd < 10_000) {
+    return { optimalChunkUsd: null, maxProfitUsd: null, pendleImpactQuotes: [] };
+  }
+  const sizes = [0.2, 0.4, 0.6, 0.8, 1.0].map((f) => Math.max(10_000, Math.round(maxClearUsd * f)));
+  const results = await Promise.all(
+    sizes.map(async (sz) => {
+      try {
+        const seizedPt = calcSeizedBaseUnits(sz, oraclePriceRaw, cfg.lltv);
+        const q = await quotePtEndToEnd(rpc, cfg, seizedPt, blockTag);
+        return { sz, profit: q.ok ? q.loanOutUsd - sz : -Infinity, pendleImpactBps: q.pendleImpactBps };
+      } catch {
+        return { sz, profit: -Infinity, pendleImpactBps: null };
+      }
+    })
+  );
+  let best = { sz: null, profit: -Infinity };
+  const pendleImpactQuotes = [];
+  for (const r of results) {
+    if (r.pendleImpactBps !== null && Number.isFinite(r.pendleImpactBps)) {
+      pendleImpactQuotes.push({ notionalUsd: r.sz, slippageBps: r.pendleImpactBps });
+    }
+    if (r.profit > best.profit) best = r;
+  }
+  return {
+    optimalChunkUsd: best.profit > 0 ? best.sz : null,
+    maxProfitUsd: best.profit > 0 ? Number(best.profit.toFixed(2)) : null,
+    pendleImpactQuotes,
+  };
 }
 
 async function collectFluidDex49(rpc, blockTag) {
@@ -659,7 +690,7 @@ async function collectPools(rpc, sharePriceUsd, blockTag) {
     susSizes.map((sz) => quoteCurveSusdatAtNav(rpc, sz, nav, blockTag))
   );
 
-  const usdatSizes = [25_000, 100_000, 200_000, 300_000, 350_000, 500_000];
+  const usdatSizes = [10_000, 25_000, 50_000, 100_000, 200_000, 300_000, 350_000, 500_000];
   const usdatCurveQuotes = await Promise.all(
     usdatSizes.map(async (sz) => {
       const dx = BigInt(sz) * 10n ** 6n;
@@ -892,6 +923,7 @@ async function collectMorpho(rpc, sharePriceUsd, blockTag, blockTimestamp) {
     let optimalProfitChunkUsd = null;
     let optimalChunkProfitUsd = null;
 
+    let pendleImpactQuotes = null;
     if (cfg.collateralKind === "sUSDat") {
       if (!oc.oracleLive || !oc.oraclePriceRaw) {
         liquidationCheck = {
@@ -943,11 +975,17 @@ async function collectMorpho(rpc, sharePriceUsd, blockTag, blockTimestamp) {
         };
       }
     } else if (cfg.pendleMarket && oc.oracleLive && oc.oraclePriceRaw && largestBorrowUsd > 100) {
-      // Full live end-to-end liquidation proof for PT-sUSDat AND PT-USDat markets!
+      // Full live end-to-end liquidation proof + optimal profit chunk for PT-sUSDat AND PT-USDat markets
       try {
         maxSingleTxClearUsd = await findMaxPtLiquidationUsd(rpc, cfg, oc.oraclePriceRaw, blockTag);
+        const [ptOpt, ptQuote] = await Promise.all([
+          findOptimalPtLiquidationChunk(rpc, cfg, oc.oraclePriceRaw, maxSingleTxClearUsd, blockTag),
+          quotePtEndToEnd(rpc, cfg, calcSeizedBaseUnits(largestBorrowUsd, oc.oraclePriceRaw, cfg.lltv), blockTag),
+        ]);
+        optimalProfitChunkUsd = ptOpt.optimalChunkUsd;
+        optimalChunkProfitUsd = ptOpt.maxProfitUsd;
+        pendleImpactQuotes = ptOpt.pendleImpactQuotes.length > 0 ? ptOpt.pendleImpactQuotes : null;
         const seizedPt = calcSeizedBaseUnits(largestBorrowUsd, oc.oraclePriceRaw, cfg.lltv);
-        const ptQuote = await quotePtEndToEnd(rpc, cfg, seizedPt, blockTag);
         const profitUsd = ptQuote.loanOutUsd - largestBorrowUsd;
         const netMarginBps = (profitUsd / largestBorrowUsd) * 10000;
         const clearablePct = Math.min(100, (maxSingleTxClearUsd / largestBorrowUsd) * 100);
@@ -1012,6 +1050,7 @@ async function collectMorpho(rpc, sharePriceUsd, blockTag, blockTimestamp) {
       maxSingleTxClearUsd,
       optimalProfitChunkUsd,
       optimalChunkProfitUsd,
+      pendleImpactQuotes,
       liquidationCheck,
     });
   }
@@ -1137,15 +1176,30 @@ export function buildHistoryEntry(snapshot) {
 }
 
 async function appendHistory(snapshot) {
-  const byBlock = new Map();
+  const BUCKET_MS = 6 * 3600 * 1000; // Fixed 6-hour UTC buckets (prevents manual dev bursts from skewing uptime)
+  const byBucket = new Map();
+  const upsert = (obj) => {
+    if (!obj?.block || !obj?.ts) return;
+    const ms = Date.parse(obj.ts);
+    if (!Number.isFinite(ms)) return;
+    const bucket = Math.floor(ms / BUCKET_MS);
+    const prev = byBucket.get(bucket);
+    // Always preserve any real oracle freeze (!oracleHealthy) inside its 6h bucket; otherwise keep latest checkpoint
+    if (!prev) {
+      byBucket.set(bucket, obj);
+    } else if (!prev.oracleHealthy && obj.oracleHealthy) {
+      return;
+    } else if (!obj.oracleHealthy || (obj.block || 0) >= (prev.block || 0)) {
+      byBucket.set(bucket, obj);
+    }
+  };
   try {
     const existing = await fs.readFile(HISTORY_PATH, "utf8");
     for (const line of existing.split("\n")) {
       const trimmed = line.trim();
       if (!trimmed) continue;
       try {
-        const obj = JSON.parse(trimmed);
-        if (obj.block) byBlock.set(obj.block, obj);
+        upsert(JSON.parse(trimmed));
       } catch {
         // ignore malformed line
       }
@@ -1153,9 +1207,8 @@ async function appendHistory(snapshot) {
   } catch {
     // first run
   }
-  const entry = buildHistoryEntry(snapshot);
-  if (entry.block) byBlock.set(entry.block, entry);
-  const sorted = Array.from(byBlock.values())
+  upsert(buildHistoryEntry(snapshot));
+  const sorted = Array.from(byBucket.values())
     .sort((a, b) => (a.block || 0) - (b.block || 0))
     .slice(-MAX_HISTORY_ENTRIES);
   const content = sorted.map((r) => JSON.stringify(r)).join("\n") + "\n";

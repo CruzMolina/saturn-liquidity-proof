@@ -1780,7 +1780,223 @@ contract SaturnBackstopForkTest {
         );
     }
 
-    // ============ Proof 27: Basic Safety Reverts ============
+    // ============ Exploit Regression #20 (Round-4 H-1): Spot Depeg Lag & Scaled Liquidation Profitability ============
+
+    function testLiquidationSpotDepegBreakerAndScaledProfitability() external {
+        _seedBackstopVault(2_000_000e6);
+        uint128 shares = _createLiquidatablePosition(MARKET_PT_USDAT_USDC, 100_000e6);
+
+        // 1. Sudden Curve spot depeg ($0.96) while EMA lags at $1.00 MUST halt liquidateToBackstop immediately
+        VM.mockCall(
+            CURVE_USDAT_USDC,
+            abi.encodeWithSignature("price_oracle(uint256)", uint256(0)),
+            abi.encode(uint256(1e18))
+        );
+        VM.mockCall(
+            CURVE_USDAT_USDC,
+            abi.encodeWithSignature("get_dy(int128,int128,uint256)", int128(1), int128(0), uint256(1_000e6)),
+            abi.encode(uint256(960e6))
+        );
+        VM.startPrank(KEEPER);
+        VM.expectPartialRevert(SaturnBackstopVault.InsufficientOutput.selector);
+        backstop.liquidateToBackstop(
+            SaturnBackstopVault.BackstopLiquidationParams({
+                marketId: MARKET_PT_USDAT_USDC,
+                borrower: BORROWER,
+                pendleMarket: PENDLE_USDAT_MKT,
+                seizedAssets: 0,
+                repaidShares: shares,
+                maxUsdcToDeploy: 105_000e6,
+                minUnderlyingOut: 0,
+                minVaultProfitUsdc: 0,
+                keeperRewardUsdc: 0,
+                maxBlock: block.number,
+                keeper: address(0),
+                holdPtToMaturity: true
+            })
+        );
+        VM.stopPrank();
+
+        // 2. Steady 0.985 depeg (passes >= 0.985 breaker): expectedValueUsdc is scaled by 0.985 so a 91.5% LLTV
+        //    PT-USDat liquidation (~2.6% nominal LIF -> ~1.1% real USDC spread) cannot pay a fake-profit bounty
+        //    or clear an overstated minVaultProfitUsdc!
+        VM.mockCall(
+            CURVE_USDAT_USDC,
+            abi.encodeWithSignature("price_oracle(uint256)", uint256(0)),
+            abi.encode(uint256(0.985e18))
+        );
+        VM.mockCall(
+            CURVE_USDAT_USDC,
+            abi.encodeWithSignature("get_dy(int128,int128,uint256)", int128(1), int128(0), uint256(1_000e6)),
+            abi.encode(uint256(985e6))
+        );
+        VM.startPrank(KEEPER);
+        VM.expectPartialRevert(SaturnBackstopVault.InsufficientVaultProfit.selector);
+        backstop.liquidateToBackstop(
+            SaturnBackstopVault.BackstopLiquidationParams({
+                marketId: MARKET_PT_USDAT_USDC,
+                borrower: BORROWER,
+                pendleMarket: PENDLE_USDAT_MKT,
+                seizedAssets: 0,
+                repaidShares: shares,
+                maxUsdcToDeploy: 105_000e6,
+                minUnderlyingOut: 0,
+                minVaultProfitUsdc: 1_800e6, // would falsely pass unscaled (~2,600), MUST revert scaled (~1,078)
+                keeperRewardUsdc: 0,
+                maxBlock: block.number,
+                keeper: address(0),
+                holdPtToMaturity: true
+            })
+        );
+        VM.stopPrank();
+        VM.clearMockedCalls();
+    }
+
+    // ============ Exploit Regression #21 (Round-4 H-2 & M-1): EMA-Consistent Unwind Vesting & Instant-Exit Pricing ============
+
+    function testEmaConsistentUnwindVestingAndInstantExitPricing() external {
+        _seedBackstopVault(2_000_000e6);
+
+        // Prepare a Processed sWR NFT (~$20k USDat)
+        VM.startPrank(SY_SUSDAT_DONOR);
+        IERC20(SUSDAT).transfer(QUEUE_SELLER, 20_000e18);
+        VM.stopPrank();
+        VM.startPrank(QUEUE_SELLER);
+        uint256 tokenId = IStakedUSDatVault(SUSDAT).requestRedeem(20_000e18, 0);
+        VM.stopPrank();
+        _processQueueTokenOnFork(tokenId);
+
+        // 1. M-1: At ema == spot == $0.997, buyQueuedNft() scales payout & gain by 0.997 -> zero totalAssets() drop!
+        VM.mockCall(
+            CURVE_USDAT_USDC,
+            abi.encodeWithSignature("price_oracle(uint256)", uint256(0)),
+            abi.encode(uint256(0.997e18))
+        );
+        VM.mockCall(
+            CURVE_USDAT_USDC,
+            abi.encodeWithSignature("get_dy(int128,int128,uint256)", int128(1), int128(0), uint256(1_000e6)),
+            abi.encode(uint256(997e6))
+        );
+        uint256 totalBeforeBuy = backstop.totalAssets();
+        VM.startPrank(QUEUE_SELLER);
+        (bool ok,) =
+            WITHDRAWAL_QUEUE.call(abi.encodeWithSignature("approve(address,uint256)", address(backstop), tokenId));
+        require(ok, "approve failed");
+        (uint256 usdcPaid,) = backstop.buyQueuedNft(tokenId, 0);
+        VM.stopPrank();
+        require(usdcPaid > 0, "buyQueuedNft failed at 0.997");
+        require(backstop.totalAssets() + 2 >= totalBeforeBuy, "M-1: totalAssets dropped on 0.997 buyQueuedNft");
+
+        // 2. H-2: During a deeper EMA dip ($0.95), filling trackedUsdat at 99.95c vests the +4.95% step-up over 24h
+        //    -> 0-wei instant jump in totalAssets(), blocking 1h JIT profit extraction!
+        VM.mockCall(
+            CURVE_USDAT_USDC,
+            abi.encodeWithSignature("price_oracle(uint256)", uint256(0)),
+            abi.encode(uint256(0.95e18))
+        );
+        uint256 totalBeforeFill = backstop.totalAssets();
+        uint256 unvestedBeforeFill = backstop.unvestedProfit();
+        uint256 fillAmt = 10_000e6;
+        VM.startPrank(AAVE_USDC_POOL);
+        _safeTransfer(USDC, MM_FILLER, fillAmt);
+        VM.stopPrank();
+        VM.startPrank(MM_FILLER);
+        IERC20(USDC).approve(address(backstop), fillAmt);
+        backstop.fillUsdatForUsdc(fillAmt);
+        VM.stopPrank();
+
+        require(backstop.unvestedProfit() > unvestedBeforeFill + 400e6, "H-2: unwind gain not vested");
+        require(backstop.totalAssets() <= totalBeforeFill + 2, "H-2: unvested instant NAV step-up on fillUsdatForUsdc");
+        VM.clearMockedCalls();
+    }
+
+    // ============ Exploit Regression #22 (Round-4 M-2 & L-1): Held-PT Weekend Dust Resilience & Canonical PT-USDat Oracle ============
+
+    function testHeldPtWeekendDustResilienceAndCanonicalPtUsdatOracle() external {
+        _seedBackstopVault(2_000_000e6);
+
+        // 1. M-2a: Partial sub-15-PT holdPtToMaturity liquidation MUST revert PartialQueueChunkBelowMinimum
+        uint128 whaleShares = _createLiquidatablePosition(MARKET_PT_SUSDAT_USDC, 50_000e6);
+        require(whaleShares > 0, "missing whale position");
+        VM.startPrank(KEEPER);
+        VM.expectPartialRevert(SaturnBackstopVault.PartialQueueChunkBelowMinimum.selector);
+        backstop.liquidateToBackstop(
+            SaturnBackstopVault.BackstopLiquidationParams({
+                marketId: MARKET_PT_SUSDAT_USDC,
+                borrower: BORROWER,
+                pendleMarket: PENDLE_SUSDAT_MKT,
+                seizedAssets: 1_000, // 0.001 PT partial dust
+                repaidShares: 0,
+                maxUsdcToDeploy: 10e6,
+                minUnderlyingOut: 0,
+                minVaultProfitUsdc: 0,
+                keeperRewardUsdc: 0,
+                maxBlock: block.number,
+                keeper: address(0),
+                holdPtToMaturity: true
+            })
+        );
+        VM.stopPrank();
+
+        // 2. M-2b: 1-shot tiny borrower (<15 PT-sUSDat) held into a weekend STRConPriceOracle freeze MUST NOT brick grossAssets/deposit
+        address tinyPtBorrower = address(0xD0571);
+        uint128 tinyShares = _createLiquidatablePositionFor(tinyPtBorrower, MARKET_PT_SUSDAT_USDC, 8e6);
+        VM.startPrank(KEEPER);
+        backstop.liquidateToBackstop(
+            SaturnBackstopVault.BackstopLiquidationParams({
+                marketId: MARKET_PT_SUSDAT_USDC,
+                borrower: tinyPtBorrower,
+                pendleMarket: PENDLE_SUSDAT_MKT,
+                seizedAssets: 0,
+                repaidShares: tinyShares,
+                maxUsdcToDeploy: 15e6,
+                minUnderlyingOut: 0,
+                minVaultProfitUsdc: 0,
+                keeperRewardUsdc: 0,
+                maxBlock: block.number,
+                keeper: address(0),
+                holdPtToMaturity: true
+            })
+        );
+        VM.stopPrank();
+
+        // Simulate weekend FeedDeviation() freeze on STRConPriceOracle -> grossAssets() & deposit() remain live!
+        VM.mockCall(STRCON_ORACLE, abi.encodeCall(ISTRConOracle.getPrice, ()), bytes(""));
+        uint256 weekendNav = backstop.grossAssets();
+        require(weekendNav > 1_990_000e6, "M-2: sub-15-PT dust bricked weekend grossAssets()");
+        uint256 weekendDep = _seedBackstopVaultFor(JIT_ATTACKER, 10_000e6);
+        require(weekendDep > 0, "M-2: sub-15-PT dust bricked weekend deposit()");
+        VM.clearMockedCalls();
+
+        // 3. L-1: PT-USDat seized first from MARKET_PT_USDAT_USDT still uses canonical PT_USDAT_USDC_ORACLE
+        address usdtPtBorrower = address(0xD0572);
+        uint128 usdtPtShares = _createLiquidatablePositionFor(usdtPtBorrower, MARKET_PT_USDAT_USDT, 25_000e6);
+        VM.startPrank(KEEPER);
+        backstop.liquidateToBackstop(
+            SaturnBackstopVault.BackstopLiquidationParams({
+                marketId: MARKET_PT_USDAT_USDT,
+                borrower: usdtPtBorrower,
+                pendleMarket: PENDLE_USDAT_MKT,
+                seizedAssets: 0,
+                repaidShares: usdtPtShares,
+                maxUsdcToDeploy: 26_000e6,
+                minUnderlyingOut: 0,
+                minVaultProfitUsdc: 200e6,
+                keeperRewardUsdc: 0,
+                maxBlock: block.number,
+                keeper: address(0),
+                holdPtToMaturity: true
+            })
+        );
+        VM.stopPrank();
+        uint256 navBeforeUsdtDepeg = backstop.grossAssets();
+        IMorphoFull.MarketParams memory usdtMp = IMorphoFull(MORPHO).idToMarketParams(MARKET_PT_USDAT_USDT);
+        VM.mockCall(usdtMp.oracle, abi.encodeWithSignature("price()"), abi.encode(uint256(2e36)));
+        require(backstop.grossAssets() == navBeforeUsdtDepeg, "L-1: USDT-market oracle drift affected PT-USDat NAV");
+        VM.clearMockedCalls();
+    }
+
+    // ============ Proof 30: Basic Safety Reverts ============
 
     function testBackstopSafetyReverts() external {
         VM.expectRevert(SaturnBackstopVault.BadCallback.selector);
