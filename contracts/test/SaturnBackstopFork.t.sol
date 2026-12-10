@@ -21,6 +21,7 @@ interface Vm {
     function mockCallRevert(address callee, bytes calldata data, bytes calldata revertData) external;
     function clearMockedCalls() external;
     function warp(uint256 newTimestamp) external;
+    function roll(uint256 newHeight) external;
     function startPrank(address sender) external;
     function stopPrank() external;
 }
@@ -2175,8 +2176,126 @@ contract SaturnBackstopForkTest {
         // Immediately trying to redeem seasoned $5M in the SAME tx (would push honest $1M LPs to ~100% util) MUST revert!
         VM.expectPartialRevert(SaturnBackstopVault.UtilizationLimitExceeded.selector);
         backstop.redeem(whaleShares, JIT_ATTACKER, JIT_ATTACKER);
+
+        // Round-7 M-1: Advancing 1 block (12 seconds) OR 2 hours MUST STILL block the full-drain bypass!
+        VM.roll(block.number + 1);
+        VM.warp(block.timestamp + 12);
+        VM.expectPartialRevert(SaturnBackstopVault.UtilizationLimitExceeded.selector);
+        backstop.redeem(whaleShares, JIT_ATTACKER, JIT_ATTACKER);
+
+        VM.warp(block.timestamp + 2 hours);
+        VM.expectPartialRevert(SaturnBackstopVault.UtilizationLimitExceeded.selector);
+        backstop.redeem(whaleShares, JIT_ATTACKER, JIT_ATTACKER);
+
+        // Honest withdrawal that preserves the 50% reserve cap still succeeds during the 24h window
+        uint256 maxAllowed = backstop.maxRedeem(JIT_ATTACKER);
+        require(maxAllowed > 0 && maxAllowed < whaleShares, "expected partial reserve-safe maxRedeem");
         VM.stopPrank();
         VM.clearMockedCalls();
+    }
+
+    // ============ Exploit Regression #25 (Round-7 M-2): PT-USDat Liquidates & Settles 24/7 During Weekend STRC Freeze ============
+
+    function testPtUsdatLiquidatesAndSettlesDuringWeekendStrcFreeze() external {
+        _seedBackstopVault(2_000_000e6);
+
+        // 1. Vault acquires real unsettled sUSDat (>5 bps of TVL) via a $150k sUSDat/USDC liquidation
+        uint128 susShares = _createLiquidatablePosition(MARKET_SUSDAT_USDC, 150_000e6);
+        VM.startPrank(KEEPER);
+        backstop.liquidateToBackstop(
+            SaturnBackstopVault.BackstopLiquidationParams({
+                marketId: MARKET_SUSDAT_USDC,
+                borrower: BORROWER,
+                pendleMarket: address(0),
+                seizedAssets: 0,
+                repaidShares: susShares,
+                maxUsdcToDeploy: 160_000e6,
+                minUnderlyingOut: 0,
+                minVaultProfitUsdc: 0,
+                keeperRewardUsdc: 0,
+                maxBlock: block.number,
+                keeper: address(0),
+                holdPtToMaturity: false
+            })
+        );
+        VM.stopPrank();
+        require(backstop.activeNftCount() == 1, "expected 1 active sWR NFT");
+
+        // 2. Create a $200k underwater PT-USDat/USDC whale on a second address
+        address ptBorrower = address(0xB7001);
+        uint128 ptShares = _createLiquidatablePositionFor(ptBorrower, MARKET_PT_USDAT_USDC, 200_000e6);
+
+        // 3. Simulate a weekend STRConPriceOracle FeedDeviation() freeze
+        VM.mockCall(STRCON_ORACLE, abi.encodeCall(ISTRConOracle.getPrice, ()), bytes(""));
+
+        // Confirm STRC-dependent grossAssets() fails closed during the freeze (as intended)
+        (bool grossOk,) = address(backstop).staticcall(abi.encodeCall(SaturnBackstopVault.grossAssets, ()));
+        require(!grossOk, "expected grossAssets() to fail closed during STRC freeze");
+
+        // 4. Yet PT-USDat/USDC liquidation (zero STRC dependency!) MUST execute cleanly & vest profit!
+        uint256 unvestedBefore = backstop.unvestedProfit();
+        VM.startPrank(KEEPER);
+        (uint256 seizedPt,, uint256 deployed,,) = backstop.liquidateToBackstop(
+            SaturnBackstopVault.BackstopLiquidationParams({
+                marketId: MARKET_PT_USDAT_USDC,
+                borrower: ptBorrower,
+                pendleMarket: PENDLE_USDAT_MKT,
+                seizedAssets: 0,
+                repaidShares: ptShares,
+                maxUsdcToDeploy: 205_000e6,
+                minUnderlyingOut: 0,
+                minVaultProfitUsdc: 1_000e6,
+                keeperRewardUsdc: 0,
+                maxBlock: block.number,
+                keeper: address(0),
+                holdPtToMaturity: true
+            })
+        );
+        VM.stopPrank();
+        require(seizedPt > 200_000e6 && deployed > 195_000e6, "PT-USDat liquidation failed during STRC freeze");
+        require(backstop.unvestedProfit() > unvestedBefore, "PT-USDat profit not vested during STRC freeze");
+
+        // 5. Warp past Jan 14, 2027 maturity while STRC oracle is STILL frozen -> settleHeldPt MUST redeem 1:1!
+        (bool expOk, bytes memory expData) = PENDLE_USDAT_MKT.staticcall(abi.encodeWithSignature("expiry()"));
+        require(expOk, "expiry read failed");
+        uint256 expiry = abi.decode(expData, (uint256));
+        VM.warp(expiry + 1 hours);
+        (uint256 usdatReceived,) = backstop.settleHeldPt(PENDLE_USDAT_MKT, type(uint256).max, seizedPt);
+        require(usdatReceived >= seizedPt, "post-maturity PT-USDat settlement failed during STRC freeze");
+        VM.clearMockedCalls();
+    }
+
+    // ============ Exploit Regression #26 (Round-7 L-2): quoteQueuedNft Uses Conservative min(EMA, Spot) ============
+
+    function testQuoteQueuedNftUsesConservativeMinEmaSpot() external {
+        _seedBackstopVault(1_000_000e6);
+
+        VM.startPrank(SY_SUSDAT_DONOR);
+        IERC20(SUSDAT).transfer(QUEUE_SELLER, 50_000e18);
+        VM.stopPrank();
+        VM.startPrank(QUEUE_SELLER);
+        uint256 tid = IStakedUSDatVault(SUSDAT).requestRedeem(50_000e18, 0);
+        VM.stopPrank();
+        _processQueueTokenOnFork(tid);
+
+        (uint256 payoutNormal, uint256 netClaim,,) = backstop.quoteQueuedNft(tid);
+        // Simulate sudden Curve USDat/USDC spot dip to $0.9975 while EMA still lags at $1.000
+        VM.mockCall(
+            CURVE_USDAT_USDC,
+            abi.encodeWithSignature("price_oracle(uint256)", uint256(0)),
+            abi.encode(uint256(1e18))
+        );
+        VM.mockCall(
+            CURVE_USDAT_USDC,
+            abi.encodeWithSignature("get_dy(int128,int128,uint256)", int128(1), int128(0), uint256(1_000e6)),
+            abi.encode(uint256(997_500_000))
+        );
+        (uint256 payoutDip,,,) = backstop.quoteQueuedNft(tid);
+        VM.clearMockedCalls();
+
+        uint256 expectedDipPayout = (((netClaim * 997_500_000 * 1e9) / 1e18) * 9_960) / 10_000;
+        require(payoutDip == expectedDipPayout, "quoteQueuedNft did not scale by min(EMA, spot)");
+        require(payoutDip < payoutNormal, "spot dip did not reduce instant-exit payout");
     }
 
     // ============ Proof 32: Basic Safety Reverts ============

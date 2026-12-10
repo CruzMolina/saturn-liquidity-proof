@@ -49,7 +49,7 @@ export const ADDRESSES = {
   PENDLE_ROUTER_STATIC: "0x263833d47eA3fA4a30f269323aba6a107f9eB14C",
 };
 
-const CURATED_MORPHO_MARKETS = [
+export const CURATED_MORPHO_MARKETS = [
   {
     id: "0x9c714afc680250b6f9ecf759bf1c66ae36830a883194017453c9cb9c123d901f",
     label: "sUSDat / USDT",
@@ -163,7 +163,7 @@ async function fetchJson(url, options = {}) {
   return res.json();
 }
 
-async function collectOracle(rpc, blockTag, blockTimestamp) {
+export async function collectOracle(rpc, blockTag, blockTimestamp) {
   const o = ADDRESSES.STRCON_ORACLE;
   const [devHex, staleHex, minHex, maxHex, primAddrHex, refAddrHex, priceRes] =
     await Promise.all([
@@ -233,7 +233,7 @@ async function readLastKnownNav() {
   }
 }
 
-async function collectVault(rpc, blockTag) {
+async function collectVault(rpc, blockTag, blockTimestamp) {
   const v = ADDRESSES.SUSDAT;
   const q = ADDRESSES.WITHDRAWAL_QUEUE;
 
@@ -313,6 +313,8 @@ async function collectVault(rpc, blockTag) {
         }
         let execCount = 0;
         let execShares = 0;
+        let execOver24hCount = 0;
+        let oldestExecAgeHrs = null;
         let limitBlockedCount = 0;
         let limitBlockedShares = 0;
         let processedCount = 0;
@@ -323,6 +325,7 @@ async function collectVault(rpc, blockTag) {
           );
           for (const hex of batch) {
             const shares = toFloat(decodeUint(hex, 0), 18);
+            const reqTimestamp = Number(decodeUint(hex, 2));
             const minSharePrice = decodeUint(hex, 3);
             const status = Number(decodeUint(hex, 4));
             if (status === 1) {
@@ -332,6 +335,11 @@ async function collectVault(rpc, blockTag) {
               } else {
                 execCount++;
                 execShares += shares;
+                if (reqTimestamp > 0 && blockTimestamp >= reqTimestamp) {
+                  const ageHrs = (blockTimestamp - reqTimestamp) / 3600;
+                  if (oldestExecAgeHrs === null || ageHrs > oldestExecAgeHrs) oldestExecAgeHrs = ageHrs;
+                  if (ageHrs >= 24) execOver24hCount++;
+                }
               }
             } else {
               processedCount++;
@@ -343,6 +351,8 @@ async function collectVault(rpc, blockTag) {
           activeNfts: nftCount,
           executablePendingCount: execCount,
           executablePendingUsdatUsd: Number((execShares * netShareUsd).toFixed(2)),
+          oldestExecutableAgeHours: oldestExecAgeHrs !== null ? Number(oldestExecAgeHrs.toFixed(1)) : null,
+          executableOver24hCount: execOver24hCount,
           limitBlockedPendingCount: limitBlockedCount,
           limitBlockedPendingUsdatUsd: Number((limitBlockedShares * netShareUsd).toFixed(2)),
           processedUnclaimedCount: processedCount,
@@ -748,9 +758,19 @@ async function collectPools(rpc, sharePriceUsd, blockTag) {
   const usdatCurveUsdat = toFloat(decodeUint(usdBal1), 6);
 
   const susSizes = [10_000, 25_000, 50_000, 100_000, 200_000, 350_000, 500_000, 750_000, 1_000_000];
-  const susCurveQuotes = await Promise.all(
-    susSizes.map((sz) => quoteCurveSusdatAtNav(rpc, sz, nav, blockTag))
-  );
+  const [susSpotQuote, ...susCurveQuotesRaw] = await Promise.all([
+    quoteCurveSusdatAtNav(rpc, 100, nav, blockTag),
+    ...susSizes.map((sz) => quoteCurveSusdatAtNav(rpc, sz, nav, blockTag)),
+  ]);
+  const susSpotDiscountBps =
+    susSpotQuote && susSpotQuote.usdcOut > 0 ? Number(susSpotQuote.slippageBps.toFixed(1)) : null;
+  const susCurveQuotes = susCurveQuotesRaw.map((q) => ({
+    ...q,
+    marginalImpactBps:
+      susSpotDiscountBps !== null && q.usdcOut > 0
+        ? Number(Math.max(0, q.slippageBps - susSpotDiscountBps).toFixed(1))
+        : null,
+  }));
 
   const usdatSizes = [10_000, 25_000, 50_000, 100_000, 200_000, 300_000, 350_000, 500_000];
   const usdatCurveQuotes = await Promise.all(
@@ -780,6 +800,7 @@ async function collectPools(rpc, sharePriceUsd, blockTag) {
       address: ADDRESSES.CURVE_SUSDAT_USDC,
       navUsedUsd: Number(nav.toFixed(6)),
       navSource: resolvedNav.source,
+      spotDiscountBps: susSpotDiscountBps,
       usdcBalance: Number(susCurveUsdc.toFixed(2)),
       susdatBalanceShares: Number(susCurveShares.toFixed(2)),
       susdatBalanceUsd: Number(susCurveSusdatUsd.toFixed(2)),
@@ -1174,7 +1195,7 @@ export async function collectSnapshot({ write = true } = {}) {
 
   const [oracle, vault, pendle] = await Promise.all([
     collectOracle(rpc, blockTag, blockTimestamp),
-    collectVault(rpc, blockTag),
+    collectVault(rpc, blockTag, blockTimestamp),
     collectPendle().catch(() => []),
   ]);
 
@@ -1225,6 +1246,7 @@ export async function collectSnapshot({ write = true } = {}) {
       ptUsdatMorphoBorrowUsd: Number(ptUsdatMorpho.reduce((s, m) => s + m.borrowUsd, 0).toFixed(2)),
       maxCurveClearUsdcMarketUsd: usdcMkt?.maxSingleTxClearUsd ?? null,
       maxCurveClearUsdtMarketUsd: usdtMkt?.maxSingleTxClearUsd ?? null,
+      maxCurveClearPtSusdatUsdcUsd: ptSusdatMarket?.maxSingleTxClearUsd ?? null,
       maxCurveClearPtUsdatUsdcUsd: ptUsdatUsdcMkt?.maxSingleTxClearUsd ?? null,
       organicCarrySpreadBps,
       pendleSusdatImpliedApyPct: pendleSusdat?.impliedApyPct ?? null,
@@ -1255,6 +1277,7 @@ export function buildHistoryEntry(snapshot) {
     navUsd: snapshot?.vault?.sharePriceUsd ?? snapshot?.pools?.curveSusdatUsdc?.navUsedUsd ?? null,
     netCashUsd: snapshot?.vault?.netUnencumberedUsdatUsd ?? snapshot?.vault?.usdatBalanceUsd ?? null,
     execQueueUsd: snapshot?.vault?.queueAudit?.executablePendingUsdatUsd ?? null,
+    oldestExecAgeHrs: snapshot?.vault?.queueAudit?.oldestExecutableAgeHours ?? null,
     curveSusUsdc: snapshot?.pools?.curveSusdatUsdc?.usdcBalance ?? null,
     curveUsdUsdc: snapshot?.pools?.curveUsdatUsdc?.usdcBalance ?? null,
     totalBorrowUsd: snapshot?.summary?.totalMorphoBorrowUsd ?? null,
