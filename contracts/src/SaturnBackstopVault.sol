@@ -463,19 +463,18 @@ contract SaturnBackstopVault {
         return (amt * (dur - elapsed)) / dur;
     }
 
-    function _ptValueUsdat(uint256 ptBal, address oracle, uint256 dustCap) internal view returns (uint256) {
-        if (ptBal >= dustCap) {
+    function _ptValueUsdat(uint256 ptBal, address oracle, bool softFail) internal view returns (uint256) {
+        if (ptBal == 0) return 0;
+        if (!softFail) {
             return (ptBal * IMorphoOraclePrice(oracle).price()) / ORACLE_PRICE_SCALE;
         }
-        if (ptBal == 0) return 0;
-        // Immaterial dust (<max(15 PT, 5 bps of vault cash)) degrades gracefully during weekend oracle freezes
+        // Combined STRC exposure < max(dustFloor, 5 bps of vault cash) degrades gracefully during weekend oracle freezes
         return (ptBal * _tryStaticUint(oracle, abi.encodeCall(IMorphoOraclePrice.price, ()))) / ORACLE_PRICE_SCALE;
     }
 
-    function _susdatValueUsdat(uint256 shares, uint256 dustCap) internal view returns (uint256) {
-        if (shares >= dustCap) return IStakedUSDatVault(SUSDAT).previewRedeem(shares);
+    function _susdatValueUsdat(uint256 shares, bool softFail) internal view returns (uint256) {
         if (shares == 0) return 0;
-        // Immaterial dust (<max(10 sUSDat, 5 bps of vault cash)) degrades gracefully during weekend oracle freezes
+        if (!softFail) return IStakedUSDatVault(SUSDAT).previewRedeem(shares);
         return _tryStaticUint(SUSDAT, abi.encodeCall(IStakedUSDatVault.previewRedeem, (shares)));
     }
 
@@ -484,13 +483,8 @@ contract SaturnBackstopVault {
     ///      (including depegged USDat/PT-USDat or small self-liquidations) can never inflate NAV or brick weekend freezes.
     function grossAssets() public view returns (uint256 total) {
         total = liquidUsdc() + trackedUsdt;
-        uint256 dustUsd = total / 2_000; // 5 bps materiality floor against cheap weekend self-liquidation DoS
-        uint256 ptDust = dustUsd > MIN_PT_REMAINDER ? dustUsd : MIN_PT_REMAINDER;
-        uint256 susDust = dustUsd * 1e12 > MIN_SPOT_QUEUE_SHARES ? dustUsd * 1e12 : MIN_SPOT_QUEUE_SHARES;
-
         uint256 usdatTotal = trackedUsdat
-            + _ptValueUsdat(trackedPtSusdat, PT_SUSDAT_USDC_ORACLE, ptDust)
-            + _ptValueUsdat(trackedPtUsdat, PT_USDAT_USDC_ORACLE, MIN_PT_REMAINDER);
+            + _ptValueUsdat(trackedPtUsdat, PT_USDAT_USDC_ORACLE, trackedPtUsdat < MIN_PT_REMAINDER);
 
         uint256 pendingShares;
         uint256 cancelledSusdat;
@@ -513,7 +507,6 @@ contract SaturnBackstopVault {
                 cancelledSusdat += shares;
             }
         }
-        usdatTotal += _susdatValueUsdat(pendingShares, susDust);
 
         uint256 spotSusdat = trackedSpotSusdat;
         if (cancelledSusdat != 0) {
@@ -521,7 +514,17 @@ contract SaturnBackstopVault {
             uint256 uncounted = actualSusdat > spotSusdat ? actualSusdat - spotSusdat : 0;
             spotSusdat += cancelledSusdat < uncounted ? cancelledSusdat : uncounted;
         }
-        usdatTotal += _susdatValueUsdat(spotSusdat, susDust);
+        uint256 totalSusdat = pendingShares + spotSusdat;
+
+        // Enforce one shared combined 5 bps materiality cap across all STRC-oracle buckets (PT-sUSDat + pending + spot)
+        uint256 combinedStrc = (trackedPtSusdat * 1e12) + totalSusdat;
+        uint256 strcDustCap = (total / 2_000) * 1e12;
+        uint256 minFloor = trackedPtSusdat != 0 ? MIN_PT_REMAINDER * 1e12 : MIN_SPOT_QUEUE_SHARES;
+        if (strcDustCap < minFloor) strcDustCap = minFloor;
+        bool strcSoftFail = combinedStrc < strcDustCap;
+
+        usdatTotal += _ptValueUsdat(trackedPtSusdat, PT_SUSDAT_USDC_ORACLE, strcSoftFail)
+            + _susdatValueUsdat(totalSusdat, strcSoftFail);
 
         if (usdatTotal != 0) {
             total += _scaleUsdat(usdatTotal, _usdatEma());
