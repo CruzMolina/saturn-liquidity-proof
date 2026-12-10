@@ -472,12 +472,9 @@ contract SaturnBackstopVault {
         return (ptBal * _tryStaticUint(oracle, abi.encodeCall(IMorphoOraclePrice.price, ()))) / ORACLE_PRICE_SCALE;
     }
 
-    /// @notice Gross mark-to-market NAV before subtracting unvested anti-JIT profit.
-    /// @dev Uses internal tracked balances for sUSDat, USDat, USDT, and held PTs so unsolicited donations
-    ///      (including depegged USDat/PT-USDat or 1-wei sUSDat) can never inflate NAV or brick weekend freezes.
-    function grossAssets() public view returns (uint256 total) {
-        total = liquidUsdc() + trackedUsdt;
-        uint256 usdatTotal = trackedUsdat
+    function _navComponents() internal view returns (uint256 cash, uint256 usdatTotal) {
+        cash = liquidUsdc() + trackedUsdt;
+        usdatTotal = trackedUsdat
             + _ptValueUsdat(trackedPtSusdat, PT_SUSDAT_USDC_ORACLE)
             + _ptValueUsdat(trackedPtUsdat, PT_USDAT_USDC_ORACLE);
 
@@ -518,13 +515,17 @@ contract SaturnBackstopVault {
             // Sub-10-share (<$10) un-queueable dust gracefully degrades to $0 during weekend oracle freezes
             usdatTotal += _tryStaticUint(SUSDAT, abi.encodeCall(IStakedUSDatVault.previewRedeem, (spotSusdat)));
         }
-
-        if (usdatTotal != 0) {
-            total += _scaleUsdat(usdatTotal, _usdatEma());
-        }
     }
 
-    function _ptDepositUplift() internal view returns (uint256 uplift) {
+    /// @notice Gross mark-to-market NAV before subtracting unvested anti-JIT profit.
+    /// @dev Uses internal tracked balances for sUSDat, USDat, USDT, and held PTs so unsolicited donations
+    ///      (including depegged USDat/PT-USDat or 1-wei sUSDat) can never inflate NAV or brick weekend freezes.
+    function grossAssets() public view returns (uint256 total) {
+        (uint256 cash, uint256 usdatTotal) = _navComponents();
+        total = cash + (usdatTotal != 0 ? _scaleUsdat(usdatTotal, _usdatEma()) : 0);
+    }
+
+    function _ptDepositUplift(uint256 depPrice) internal view returns (uint256 uplift) {
         uint256 ptBal = trackedPtSusdat;
         if (ptBal < MIN_PT_REMAINDER) return 0;
         uint256 oracleVal = (ptBal * IMorphoOraclePrice(PT_SUSDAT_USDC_ORACLE).price()) / ORACLE_PRICE_SCALE;
@@ -532,7 +533,7 @@ contract SaturnBackstopVault {
         if (twapPrice > 0) {
             uint256 twapVal = (ptBal * uint256(twapPrice)) / 1e18;
             if (twapVal > oracleVal) {
-                uplift = _scaleUsdat(twapVal - oracleVal, _usdatEma());
+                uplift = _scaleUsdat(twapVal - oracleVal, depPrice);
             }
         }
     }
@@ -552,10 +553,17 @@ contract SaturnBackstopVault {
         return (shares * (totalAssets() + VIRTUAL_ASSETS)) / (totalSupply + VIRTUAL_SHARES);
     }
 
-    /// @notice Prices new deposits against `grossAssets() + _ptDepositUplift()` (full gross NAV + PT-sUSDat TWAP uplift)
-    ///         so post-liquidation back-runners cannot dilute existing LPs' unvested profits or oracle haircut gains.
+    /// @notice Prices new deposits against full gross NAV (marking USDat claims at max(EMA, spot) capped at $1,
+    ///         plus PT-sUSDat TWAP uplift) so back-runners cannot dilute unvested profits, oracle haircuts, or EMA recovery.
     function previewDeposit(uint256 assets) public view returns (uint256) {
-        return (assets * (totalSupply + VIRTUAL_SHARES)) / (grossAssets() + _ptDepositUplift() + VIRTUAL_ASSETS);
+        (uint256 cash, uint256 usdatTotal) = _navComponents();
+        uint256 depPrice = _usdatEma();
+        if (usdatTotal != 0 && depPrice < 1e18) {
+            uint256 spot = _usdatSpot();
+            if (spot > depPrice) depPrice = spot;
+        }
+        uint256 depNav = cash + (usdatTotal != 0 ? _scaleUsdat(usdatTotal, depPrice) : 0) + _ptDepositUplift(depPrice);
+        return (assets * (totalSupply + VIRTUAL_SHARES)) / (depNav + VIRTUAL_ASSETS);
     }
 
     function previewRedeem(uint256 shares) external view returns (uint256) {

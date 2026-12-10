@@ -1887,13 +1887,25 @@ contract SaturnBackstopForkTest {
         require(usdcPaid > 0, "buyQueuedNft failed at 0.997");
         require(backstop.totalAssets() + 2 >= totalBeforeBuy, "M-1: totalAssets dropped on 0.997 buyQueuedNft");
 
-        // 2. H-2: During a deeper EMA dip ($0.95), filling trackedUsdat at 99.95c vests the +4.95% step-up over 24h
-        //    -> 0-wei instant jump in totalAssets(), blocking 1h JIT profit extraction!
+        // 2. H-2 & passive EMA recovery: during a deeper EMA dip ($0.95) while spot snaps back to $1.00,
+        //    previewDeposit() prices incoming deposits using max(EMA, spot) = $1.00 (blocking passive EMA-recovery JIT),
+        //    AND filling trackedUsdat at 99.95c vests the +4.95% step-up over 24h (0-wei instant jump in totalAssets()).
         VM.mockCall(
             CURVE_USDAT_USDC,
             abi.encodeWithSignature("price_oracle(uint256)", uint256(0)),
             abi.encode(uint256(0.95e18))
         );
+        VM.mockCall(
+            CURVE_USDAT_USDC,
+            abi.encodeWithSignature("get_dy(int128,int128,uint256)", int128(1), int128(0), uint256(1_000e6)),
+            abi.encode(uint256(1_000e6))
+        );
+        uint256 sharesAtSpotRecovery = backstop.previewDeposit(1_000_000e6);
+        uint256 discountedGross = backstop.grossAssets();
+        uint256 sharesIfPricedAtLaggingEma =
+            (1_000_000e6 * (backstop.totalSupply() + 1e6)) / (discountedGross + 1e6);
+        require(sharesAtSpotRecovery < sharesIfPricedAtLaggingEma, "passive EMA recovery allowed cheap JIT deposit");
+
         uint256 totalBeforeFill = backstop.totalAssets();
         uint256 unvestedBeforeFill = backstop.unvestedProfit();
         uint256 fillAmt = 10_000e6;

@@ -684,10 +684,20 @@
         `1-tx Curve: ${fmtUsd(summary.maxCurveClearPtUsdatUsdcUsd)} · ${vault.usdatBacking ? fmtUsd(vault.usdatBacking.pyusdxBalanceUsd) + " PYUSDx 1:1" : "1:1 PYUSDx"}`;
 
       const primaryForKpi = morphoMarkets.filter((m) => m.primary !== false && m.borrowUsd >= 5000);
+      const pSusForKpi = pendleMarkets.find((p) => p.name === "sUSDat");
+      const pUsdForKpi = pendleMarkets.find((p) => p.name === "USDat");
+      const kpiYieldOf = (m) =>
+        m.collateralKind === "PT-sUSDat" ? (pSusForKpi?.impliedApyPct ?? 11.0)
+          : m.collateralKind === "PT-USDat" ? (pUsdForKpi?.impliedApyPct ?? 6.5)
+            : 11.0;
       const totalPreKinkUsd = primaryForKpi.reduce(
         (acc, m) => acc + Math.max(0, (m.supplyUsd || 0) * 0.9 - (m.borrowUsd || 0)),
         0
       );
+      const posCarryPreKinkUsd = primaryForKpi.reduce((acc, m) => {
+        const carry = kpiYieldOf(m) - (m.borrowApyPct ?? 6.0);
+        return acc + (carry > 0 ? Math.max(0, (m.supplyUsd || 0) * 0.9 - (m.borrowUsd || 0)) : 0);
+      }, 0);
       const ptSusKpi = morphoMarkets.find((m) => m.collateralKind === "PT-sUSDat");
       const ptSusPreKink = ptSusKpi
         ? Math.max(0, ptSusKpi.supplyUsd * 0.9 - ptSusKpi.borrowUsd)
@@ -700,13 +710,13 @@
         spreadEl.textContent = carryTag;
         spreadEl.style.color = "var(--green)";
         document.getElementById("kpi-spread-sub").textContent =
-          `${fmtUsd(ptSusPreKink)} PT-sUSDat open · ${fmtUsd(totalPreKinkUsd)} total pre-kink`;
+          `${fmtUsd(ptSusPreKink)} PT-sUSDat open · ${fmtUsd(posCarryPreKinkUsd)} pos-carry pre-kink`;
       } else {
-        spreadLbl.textContent = "Deployable Pre-Kink Cap";
-        spreadEl.textContent = fmtUsd(totalPreKinkUsd);
-        spreadEl.style.color = totalPreKinkUsd >= 100000 ? "var(--amber)" : "var(--red)";
+        spreadLbl.textContent = "Positive-Carry Pre-Kink Cap";
+        spreadEl.textContent = fmtUsd(posCarryPreKinkUsd);
+        spreadEl.style.color = posCarryPreKinkUsd >= 100000 ? "var(--amber)" : "var(--red)";
         document.getElementById("kpi-spread-sub").textContent =
-          `PT-sUSDat ${carryTag} CAPPED (90% kink) · Pendle ${summary.pendleSusdatImpliedApyPct ?? "—"}%`;
+          `Total pre-kink ${fmtUsd(totalPreKinkUsd)} · PT-sUSDat ${carryTag} CAPPED (90%)`;
       }
 
       // Morpho Primary Matrix (grouped by underlying collateral risk: STRCon credit vs 1:1 PYUSDx PT-USDat)
