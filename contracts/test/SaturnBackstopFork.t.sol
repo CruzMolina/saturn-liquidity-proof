@@ -972,8 +972,8 @@ contract SaturnBackstopForkTest {
         _seedBackstopVault(1_000_000e6);
         uint256 attackerShares = _seedBackstopVaultFor(JIT_ATTACKER, 10_000_000e6);
 
-        // Attacker sells a ~$4M sWR NFT (pushes util from 0% -> ~36% while vault is $11M)
-        uint256 susdatAmt = 4_150_000e18;
+        // Attacker sells a ~$2.4M Requested sWR NFT (pushes util from 0% -> ~22%, under 25% Requested cap)
+        uint256 susdatAmt = 2_400_000e18;
         VM.startPrank(SY_SUSDAT_DONOR);
         IERC20(SUSDAT).transfer(QUEUE_SELLER, susdatAmt);
         VM.stopPrank();
@@ -992,10 +992,10 @@ contract SaturnBackstopForkTest {
         // Warp 1h + 1s (past 1h deposit lock, still within 24h seasoning)
         VM.warp(block.timestamp + 1 hours + 1);
 
-        // Attacker attempting to withdraw $6M (pushing util > 50%) MUST revert UtilizationLimitExceeded
+        // Attacker attempting to withdraw $7M (pushing util > 50%) MUST revert UtilizationLimitExceeded
         VM.startPrank(JIT_ATTACKER);
         VM.expectPartialRevert(SaturnBackstopVault.UtilizationLimitExceeded.selector);
-        backstop.withdraw(6_000_000e6, JIT_ATTACKER, JIT_ATTACKER);
+        backstop.withdraw(7_000_000e6, JIT_ATTACKER, JIT_ATTACKER);
 
         // Attacker attempting to hop wallets via share transfer while vault is utilized within 24h MUST revert DepositLocked
         VM.expectPartialRevert(SaturnBackstopVault.DepositLocked.selector);
@@ -2092,8 +2092,16 @@ contract SaturnBackstopForkTest {
         VM.mockCall(STRCON_ORACLE, abi.encodeCall(ISTRConOracle.getPrice, ()), bytes(""));
         uint256 navWeekend = backstop.grossAssets();
         require(navWeekend > 1_990_000e6, "M-2: 11 sUSDat / 16 PT-sUSDat self-liq bricked weekend grossAssets()");
-        uint256 depShares = _seedBackstopVaultFor(JIT_ATTACKER, 10_000e6);
-        require(depShares > 0, "M-2: small self-liq bricked weekend deposit()");
+        // Round-6 H-1: While withdrawals/grossAssets stay 100% live up to 5 bps, deposits MUST fail closed when
+        // combinedStrc >= minFloor ($15) fell back to $0 during a weekend freeze (blocks Monday-open deposit/redeem arb!)
+        VM.expectPartialRevert(SaturnBackstopVault.InsufficientOutput.selector);
+        backstop.previewDeposit(10_000e6);
+        // Seasoned LP_1 can STILL withdraw liquid USDC cleanly during the weekend freeze!
+        VM.warp(block.timestamp + 2 hours);
+        VM.startPrank(LP_1);
+        uint256 weekendWithdrawn = backstop.withdraw(10_000e6, LP_1, LP_1);
+        VM.stopPrank();
+        require(weekendWithdrawn > 0, "M-2: small self-liq bricked weekend withdraw()");
         VM.clearMockedCalls();
 
         // 3. L-1: Sole seasoned LP calling redeem(maxRedeem(LP)) when liquidUsdc() < grossAssets() MUST succeed!
@@ -2101,9 +2109,6 @@ contract SaturnBackstopForkTest {
         uint256 liveStrconPrice = ISTRConOracle(STRCON_ORACLE).getPrice();
         VM.warp(block.timestamp + 25 hours);
         VM.mockCall(STRCON_ORACLE, abi.encodeCall(ISTRConOracle.getPrice, ()), abi.encode(liveStrconPrice));
-        VM.startPrank(JIT_ATTACKER);
-        backstop.redeem(backstop.balanceOf(JIT_ATTACKER), JIT_ATTACKER, JIT_ATTACKER);
-        VM.stopPrank();
         // Add a small fresh Processed NFT so unvestedProfit() > 0 while liquidUsdc() < grossAssets()
         VM.startPrank(SY_SUSDAT_DONOR);
         IERC20(SUSDAT).transfer(QUEUE_SELLER, 10_000e18);
@@ -2130,7 +2135,51 @@ contract SaturnBackstopForkTest {
         VM.clearMockedCalls();
     }
 
-    // ============ Proof 31: Basic Safety Reverts ============
+    // ============ Exploit Regression #24 (Round-6 M-1 & M-2): 25% Requested NFT Cap & Atomic Same-Tx Reserve Bypass Blocked ============
+
+    function testRequestedNft25PctCapAndAtomicSameTxReserveBypassBlocked() external {
+        _seedBackstopVault(1_000_000e6);
+
+        // 1. M-1: Unprocessed Requested sWR NFT pushing util to ~35% (>25% cap) MUST revert UtilizationLimitExceeded,
+        //    while the exact same NFT once Processed (zero STRC price risk) clears cleanly under the 50% cap!
+        VM.startPrank(SY_SUSDAT_DONOR);
+        IERC20(SUSDAT).transfer(QUEUE_SELLER, 350_000e18);
+        VM.stopPrank();
+        VM.startPrank(QUEUE_SELLER);
+        uint256 reqId = IStakedUSDatVault(SUSDAT).requestRedeem(350_000e18, 0);
+        (bool okReq,) =
+            WITHDRAWAL_QUEUE.call(abi.encodeWithSignature("approve(address,uint256)", address(backstop), reqId));
+        require(okReq, "approve reqId failed");
+        VM.expectPartialRevert(SaturnBackstopVault.UtilizationLimitExceeded.selector);
+        backstop.buyQueuedNft(reqId, 0);
+        VM.stopPrank();
+
+        // 2. M-2: A 24h-seasoned whale LP cannot atomically sell an sWR NFT and immediately redeem all seasoned
+        //    liquidity in the same tx to leave honest LPs >50% illiquid (blocked via transient instantExitThisTx!)
+        uint256 whaleShares = _seedBackstopVaultFor(JIT_ATTACKER, 5_000_000e6);
+        uint256 liveStrcon = ISTRConOracle(STRCON_ORACLE).getPrice();
+        VM.warp(block.timestamp + 25 hours);
+        VM.mockCall(STRCON_ORACLE, abi.encodeCall(ISTRConOracle.getPrice, ()), abi.encode(liveStrcon));
+
+        // Now vault TVL is $6M; selling $1M Requested NFT is ~16.7% util (<25% cap) -> succeeds
+        VM.startPrank(SY_SUSDAT_DONOR);
+        IERC20(SUSDAT).transfer(JIT_ATTACKER, 1_000_000e18);
+        VM.stopPrank();
+        VM.startPrank(JIT_ATTACKER);
+        uint256 whaleNft = IStakedUSDatVault(SUSDAT).requestRedeem(1_000_000e18, 0);
+        (bool okWhale,) =
+            WITHDRAWAL_QUEUE.call(abi.encodeWithSignature("approve(address,uint256)", address(backstop), whaleNft));
+        require(okWhale, "approve whaleNft failed");
+        backstop.buyQueuedNft(whaleNft, 0);
+
+        // Immediately trying to redeem seasoned $5M in the SAME tx (would push honest $1M LPs to ~100% util) MUST revert!
+        VM.expectPartialRevert(SaturnBackstopVault.UtilizationLimitExceeded.selector);
+        backstop.redeem(whaleShares, JIT_ATTACKER, JIT_ATTACKER);
+        VM.stopPrank();
+        VM.clearMockedCalls();
+    }
+
+    // ============ Proof 32: Basic Safety Reverts ============
 
     function testBackstopSafetyReverts() external {
         VM.expectRevert(SaturnBackstopVault.BadCallback.selector);

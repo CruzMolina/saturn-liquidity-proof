@@ -46,6 +46,7 @@ export const ADDRESSES = {
   STRC_MIRROR: "0xa2Cf4B9410cEbcDCeb3cFf772aC0219F6D1105C9",
   PT_SUSDAT_YT: "0xC38901aA77112EFC519A1F8BD501eB2F68055689",
   PT_SUSDAT_PENDLE_FEED: "0x4B5cDfA62998d3347FEBA8374A24D6eaf99BB61E",
+  PENDLE_ROUTER_STATIC: "0x263833d47eA3fA4a30f269323aba6a107f9eB14C",
 };
 
 const CURATED_MORPHO_MARKETS = [
@@ -544,32 +545,91 @@ async function findOptimalSusdatProfitChunkUsd(rpc, oraclePriceRaw, lltvFloat, l
   };
 }
 
-// End-to-end Pendle PT -> underlying (sUSDat or USDat) -> Curve -> loanToken quote
-async function quotePtEndToEnd(rpc, cfg, ptRawBigInt, blockTag) {
-  const dead = "0x000000000000000000000000000000000000dEaD";
+// Pure on-chain Pendle AMM quote via PendleRouterStatic (100% AMM-only — exact match with SaturnMorphoLiquidator emptyLimit!)
+async function quotePendleAmmExitRaw(rpc, cfg, ptRawBigInt, blockTag) {
   const tokenOut = cfg.collateralKind === "PT-sUSDat" ? ADDRESSES.SUSDAT : ADDRESSES.USDAT;
-  const url =
-    `https://api-v2.pendle.finance/core/v2/sdk/1/markets/${cfg.pendleMarket}/swap` +
-    `?receiver=${dead}&slippage=0.05&enableAggregator=false` +
-    `&tokenIn=${cfg.ptAddress}&tokenOut=${tokenOut}&amountIn=${ptRawBigInt.toString()}`;
-  const res = await fetchJson(url);
-  const underOutRaw = BigInt(res?.data?.amountOut || "0");
-  const pendleImpactBps = Math.abs(Number(res?.data?.priceImpact || 0)) * 10000;
+  const calldata =
+    SELECTORS.swapExactPtForTokenStatic +
+    padAddress(cfg.pendleMarket) +
+    padUint(ptRawBigInt) +
+    padAddress(tokenOut);
+  const res = await rpc.tryEthCall(ADDRESSES.PENDLE_ROUTER_STATIC, calldata, blockTag);
+  if (!res.ok) return { ok: false, underOutRaw: 0n, error: res.error };
+  return { ok: true, underOutRaw: decodeUint(res.result, 0), error: null };
+}
+
+async function quotePendleAmmEntryRaw(rpc, cfg, tokenInRawBigInt, blockTag) {
+  const tokenIn = cfg.collateralKind === "PT-sUSDat" ? ADDRESSES.SUSDAT : ADDRESSES.USDAT;
+  const calldata =
+    SELECTORS.swapExactTokenForPtStatic +
+    padAddress(cfg.pendleMarket) +
+    padAddress(tokenIn) +
+    padUint(tokenInRawBigInt);
+  const res = await rpc.tryEthCall(ADDRESSES.PENDLE_ROUTER_STATIC, calldata, blockTag);
+  if (!res.ok) return { ok: false, ptOutRaw: 0n, error: res.error };
+  return { ok: true, ptOutRaw: decodeUint(res.result, 0), error: null };
+}
+
+// End-to-end pure on-chain AMM Pendle PT -> underlying (sUSDat or USDat) -> Curve -> loanToken quote
+async function quotePtEndToEnd(rpc, cfg, ptRawBigInt, blockTag, spotRefOutPerPt = null) {
+  const amm = await quotePendleAmmExitRaw(rpc, cfg, ptRawBigInt, blockTag);
+  if (!amm.ok || amm.underOutRaw === 0n) {
+    return { ok: false, pendleImpactBps: null, loanOutUsd: 0, error: amm.error || "Pendle AMM revert" };
+  }
+  const underDec = cfg.collateralKind === "PT-sUSDat" ? 18 : 6;
+  const ptFloat = toFloat(ptRawBigInt, 6);
+  const underFloat = toFloat(amm.underOutRaw, underDec);
+  const actualRate = ptFloat > 0 ? underFloat / ptFloat : 0;
+  let pendleImpactBps = 0;
+  if (spotRefOutPerPt && spotRefOutPerPt > 0 && actualRate > 0) {
+    pendleImpactBps = Math.max(0, ((spotRefOutPerPt - actualRate) / spotRefOutPerPt) * 10000);
+  }
 
   const curveLeg =
     cfg.collateralKind === "PT-sUSDat"
-      ? await quoteSusdatSharesOut(rpc, underOutRaw, cfg.loanSymbol, blockTag)
-      : await quoteUsdatRawOut(rpc, underOutRaw, cfg.loanSymbol, blockTag);
+      ? await quoteSusdatSharesOut(rpc, amm.underOutRaw, cfg.loanSymbol, blockTag)
+      : await quoteUsdatRawOut(rpc, amm.underOutRaw, cfg.loanSymbol, blockTag);
 
   return {
     ok: curveLeg.ok,
     pendleImpactBps: Number(pendleImpactBps.toFixed(1)),
     loanOutUsd: Number((curveLeg.loanOut || 0).toFixed(2)),
+    error: curveLeg.ok ? null : curveLeg.error,
   };
 }
 
-// 9-step binary search (~$930 precision) for max profitable 1-tx PT liquidation
-async function findMaxPtLiquidationUsd(rpc, cfg, oraclePriceRaw, blockTag) {
+async function getPendleSpotExitRate(rpc, cfg, blockTag) {
+  const refPt = 1_000n * 10n ** 6n;
+  const q = await quotePendleAmmExitRaw(rpc, cfg, refPt, blockTag);
+  if (!q.ok || q.underOutRaw === 0n) return null;
+  const underDec = cfg.collateralKind === "PT-sUSDat" ? 18 : 6;
+  return toFloat(q.underOutRaw, underDec) / 1000;
+}
+
+async function collectPendleEntryQuotes(rpc, cfg, sharePriceUsd, blockTag) {
+  const underDec = cfg.collateralKind === "PT-sUSDat" ? 18 : 6;
+  const unitUsd = cfg.collateralKind === "PT-sUSDat" ? (sharePriceUsd || 1.0) : 1.0;
+  const refRaw = BigInt(Math.round((1_000 / unitUsd) * 10 ** (underDec === 18 ? 6 : 6))) * (underDec === 18 ? 10n ** 12n : 1n);
+  const refQ = await quotePendleAmmEntryRaw(rpc, cfg, refRaw, blockTag);
+  if (!refQ.ok || refQ.ptOutRaw === 0n) return [];
+  const refPtPerUsd = toFloat(refQ.ptOutRaw, 6) / 1000;
+
+  const sizes = [25_000, 100_000, 250_000, 500_000];
+  const quotes = await Promise.all(
+    sizes.map(async (sz) => {
+      const inRaw = BigInt(Math.round((sz / unitUsd) * 1e6)) * (underDec === 18 ? 10n ** 12n : 1n);
+      const q = await quotePendleAmmEntryRaw(rpc, cfg, inRaw, blockTag);
+      if (!q.ok || q.ptOutRaw === 0n) return null;
+      const ptPerUsd = toFloat(q.ptOutRaw, 6) / sz;
+      const impactBps = Math.max(0, ((refPtPerUsd - ptPerUsd) / refPtPerUsd) * 10000);
+      return { notionalUsd: sz, slippageBps: Number(impactBps.toFixed(1)) };
+    })
+  );
+  return quotes.filter(Boolean);
+}
+
+// 9-step binary search (~$930 precision) for max profitable 1-tx pure-AMM PT liquidation
+async function findMaxPtLiquidationUsd(rpc, cfg, oraclePriceRaw, blockTag, spotRefOutPerPt) {
   let lo = 25_000;
   let hi = 500_000;
   let best = 0;
@@ -577,7 +637,7 @@ async function findMaxPtLiquidationUsd(rpc, cfg, oraclePriceRaw, blockTag) {
     const mid = Math.floor((lo + hi) / 2);
     try {
       const seizedPt = calcSeizedBaseUnits(mid, oraclePriceRaw, cfg.lltv);
-      const q = await quotePtEndToEnd(rpc, cfg, seizedPt, blockTag);
+      const q = await quotePtEndToEnd(rpc, cfg, seizedPt, blockTag, spotRefOutPerPt);
       if (q.ok && q.loanOutUsd >= mid * 1.0025) {
         best = mid;
         lo = mid + 1;
@@ -591,7 +651,7 @@ async function findMaxPtLiquidationUsd(rpc, cfg, oraclePriceRaw, blockTag) {
   return best;
 }
 
-async function findOptimalPtLiquidationChunk(rpc, cfg, oraclePriceRaw, maxClearUsd, blockTag) {
+async function findOptimalPtLiquidationChunk(rpc, cfg, oraclePriceRaw, maxClearUsd, blockTag, spotRefOutPerPt) {
   if (!maxClearUsd || maxClearUsd < 10_000) {
     return { optimalChunkUsd: null, maxProfitUsd: null, pendleImpactQuotes: [] };
   }
@@ -600,7 +660,7 @@ async function findOptimalPtLiquidationChunk(rpc, cfg, oraclePriceRaw, maxClearU
     sizes.map(async (sz) => {
       try {
         const seizedPt = calcSeizedBaseUnits(sz, oraclePriceRaw, cfg.lltv);
-        const q = await quotePtEndToEnd(rpc, cfg, seizedPt, blockTag);
+        const q = await quotePtEndToEnd(rpc, cfg, seizedPt, blockTag, spotRefOutPerPt);
         return { sz, profit: q.ok ? q.loanOutUsd - sz : -Infinity, pendleImpactBps: q.pendleImpactBps };
       } catch {
         return { sz, profit: -Infinity, pendleImpactBps: null };
@@ -922,7 +982,15 @@ async function collectMorpho(rpc, sharePriceUsd, blockTag, blockTimestamp) {
         ? Number((((oc.oraclePriceUsd - sharePriceUsd) / sharePriceUsd) * 100).toFixed(2))
         : cfg.collateralKind === "PT-sUSDat" && oc.oraclePriceUsd && ptSusPendleTwapUsd
           ? Number((((oc.oraclePriceUsd - ptSusPendleTwapUsd) / ptSusPendleTwapUsd) * 100).toFixed(2))
-          : null;
+          : cfg.collateralKind === "PT-USDat" && oc.oraclePriceUsd
+            ? Number(((oc.oraclePriceUsd - 1.0) * 100).toFixed(2))
+            : null;
+    const oracleBasisNote =
+      cfg.collateralKind === "sUSDat"
+        ? "vs sUSDat NAV"
+        : cfg.collateralKind === "PT-sUSDat"
+          ? "vs Pendle 900s TWAP (-5.5% ConstantOracle)"
+          : "vs $1.00 par (Pendle 900s PT-to-USDat TWAP; assumes 1 USDat = $1)";
 
     const daysToExpiry = cfg.ptExpiry
       ? Math.max(0, Math.round((new Date(cfg.ptExpiry).getTime() - blockTimestamp * 1000) / 86400000))
@@ -934,6 +1002,7 @@ async function collectMorpho(rpc, sharePriceUsd, blockTag, blockTimestamp) {
     let optimalChunkProfitUsd = null;
 
     let pendleImpactQuotes = null;
+    let pendleEntryQuotes = null;
     if (cfg.collateralKind === "sUSDat") {
       if (!oc.oracleLive || !oc.oraclePriceRaw) {
         liquidationCheck = {
@@ -985,36 +1054,41 @@ async function collectMorpho(rpc, sharePriceUsd, blockTag, blockTimestamp) {
         };
       }
     } else if (cfg.pendleMarket && oc.oracleLive && oc.oraclePriceRaw && largestBorrowUsd > 100) {
-      // Full live end-to-end liquidation proof + optimal profit chunk for PT-sUSDat AND PT-USDat markets
+      // Pure on-chain PendleRouterStatic AMM liquidation proof + entry/exit impact curves (zero hidden limit orders!)
       try {
-        maxSingleTxClearUsd = await findMaxPtLiquidationUsd(rpc, cfg, oc.oraclePriceRaw, blockTag);
-        const [ptOpt, ptQuote] = await Promise.all([
-          findOptimalPtLiquidationChunk(rpc, cfg, oc.oraclePriceRaw, maxSingleTxClearUsd, blockTag),
-          quotePtEndToEnd(rpc, cfg, calcSeizedBaseUnits(largestBorrowUsd, oc.oraclePriceRaw, cfg.lltv), blockTag),
+        const spotExitRate = await getPendleSpotExitRate(rpc, cfg, blockTag);
+        maxSingleTxClearUsd = await findMaxPtLiquidationUsd(rpc, cfg, oc.oraclePriceRaw, blockTag, spotExitRate);
+        const [ptOpt, ptEntry, ptQuote] = await Promise.all([
+          findOptimalPtLiquidationChunk(rpc, cfg, oc.oraclePriceRaw, maxSingleTxClearUsd, blockTag, spotExitRate),
+          collectPendleEntryQuotes(rpc, cfg, sharePriceUsd, blockTag),
+          quotePtEndToEnd(rpc, cfg, calcSeizedBaseUnits(largestBorrowUsd, oc.oraclePriceRaw, cfg.lltv), blockTag, spotExitRate),
         ]);
         optimalProfitChunkUsd = ptOpt.optimalChunkUsd;
         optimalChunkProfitUsd = ptOpt.maxProfitUsd;
         pendleImpactQuotes = ptOpt.pendleImpactQuotes.length > 0 ? ptOpt.pendleImpactQuotes : null;
+        pendleEntryQuotes = ptEntry.length > 0 ? ptEntry : null;
         const seizedPt = calcSeizedBaseUnits(largestBorrowUsd, oc.oraclePriceRaw, cfg.lltv);
-        const profitUsd = ptQuote.loanOutUsd - largestBorrowUsd;
-        const netMarginBps = (profitUsd / largestBorrowUsd) * 10000;
+        const profitUsd = ptQuote.ok ? ptQuote.loanOutUsd - largestBorrowUsd : -largestBorrowUsd;
+        const netMarginBps = ptQuote.ok ? (profitUsd / largestBorrowUsd) * 10000 : -10000;
         const clearablePct = Math.min(100, (maxSingleTxClearUsd / largestBorrowUsd) * 100);
         const chunks = maxSingleTxClearUsd > 0 ? Math.max(1, Math.ceil(largestBorrowUsd / maxSingleTxClearUsd)) : null;
 
         liquidationCheck = {
           route:
             cfg.collateralKind === "PT-sUSDat"
-              ? "Pendle AMM -> sUSDat -> Curve USDC"
-              : `Pendle AMM -> USDat -> Curve USDC${cfg.loanSymbol === "USDT" ? " -> 3pool USDT" : ""}`,
+              ? "Pendle AMM (RouterStatic) -> sUSDat -> Curve USDC"
+              : `Pendle AMM (RouterStatic) -> USDat -> Curve USDC${cfg.loanSymbol === "USDT" ? " -> 3pool USDT" : ""}`,
           largestBorrowerDebtUsd: Number(largestBorrowUsd.toFixed(2)),
           seizedShares: Number(toFloat(seizedPt, 6).toFixed(2)),
           pendleImpactBps: ptQuote.pendleImpactBps,
-          expectedLoanOutUsd: ptQuote.loanOutUsd,
-          netLiquidatorProfitUsd: Number(profitUsd.toFixed(2)),
-          netLiquidatorMarginBps: Number(netMarginBps.toFixed(1)),
+          ammCapHitOnFullWhale: !ptQuote.ok,
+          ammError: ptQuote.error,
+          expectedLoanOutUsd: ptQuote.ok ? ptQuote.loanOutUsd : null,
+          netLiquidatorProfitUsd: ptQuote.ok ? Number(profitUsd.toFixed(2)) : null,
+          netLiquidatorMarginBps: ptQuote.ok ? Number(netMarginBps.toFixed(1)) : null,
           clearablePctOfLargest: Number(clearablePct.toFixed(1)),
           estimatedChunks: chunks,
-          status: netMarginBps >= 25 ? "CLEARS_PROFITABLY" : "PARTIAL_OR_BACKSTOP",
+          status: ptQuote.ok && netMarginBps >= 25 ? "CLEARS_PROFITABLY" : "PARTIAL_OR_BACKSTOP",
         };
       } catch {
         liquidationCheck = null;
@@ -1033,6 +1107,7 @@ async function collectMorpho(rpc, sharePriceUsd, blockTag, blockTimestamp) {
       oracleError: oc.oracleError,
       oraclePriceUsd: oc.oraclePriceUsd !== null ? Number(oc.oraclePriceUsd.toFixed(6)) : null,
       oracleVsNavPct,
+      oracleBasisNote,
       pendleTwapUsd: cfg.collateralKind === "PT-sUSDat" ? ptSusPendleTwapUsd : null,
       pendlePyIndex: cfg.collateralKind === "PT-sUSDat" ? ptSusPyIndex : null,
       lltvPct: Number((cfg.lltv * 100).toFixed(1)),
@@ -1061,6 +1136,7 @@ async function collectMorpho(rpc, sharePriceUsd, blockTag, blockTimestamp) {
       optimalProfitChunkUsd,
       optimalChunkProfitUsd,
       pendleImpactQuotes,
+      pendleEntryQuotes,
       liquidationCheck,
     });
   }

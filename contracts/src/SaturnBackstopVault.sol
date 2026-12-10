@@ -235,8 +235,9 @@ contract SaturnBackstopVault {
     uint256 private constant MAX_QUEUE_DISCOUNT_BPS = 250;
     /// @notice Flat discount for already-`Processed` sWR NFTs (40 bps > 15 bps max Curve unwind discount).
     uint256 public constant PROCESSED_NFT_DISCOUNT_BPS = 40;
-    /// @notice Hard utilization ceiling for instant-exit NFT purchases (50% reserved exclusively for liquidations).
+    /// @notice Hard utilization ceiling for instant-exit NFT purchases (50% Processed; 25% unprocessed Requested).
     uint256 private constant MAX_INSTANT_EXIT_UTIL_BPS = 5_000;
+    uint256 private constant MAX_REQUESTED_EXIT_UTIL_BPS = 2_500;
     /// @notice Minimum net claim size ($5,000 USDat) for instant-exit NFT purchases (blocks dust-NFT slot griefing).
     uint256 private constant MIN_INSTANT_EXIT_CLAIM_USDAT = 5_000e6;
     /// @notice Max slots usable by instant-exit NFTs (leaves 48/64 slots reserved strictly for Morpho liquidations).
@@ -289,6 +290,7 @@ contract SaturnBackstopVault {
     uint256 private spotSusdatOldestTimestamp;
     uint256 private lastSpotQueueTimestamp;
     uint256 private lastUsdatArrivalTimestamp;
+    uint256 private lastInstantExitBlock;
 
     // ============ Vault Settlement Tracking ============
 
@@ -436,9 +438,14 @@ contract SaturnBackstopVault {
         return price < 1e18 ? (amount * price) / 1e18 : amount;
     }
 
-    function _tryStaticUint(address target, bytes memory callData) internal view returns (uint256 val) {
-        (bool ok, bytes memory ret) = target.staticcall(callData);
-        if (ok && ret.length >= 32) val = abi.decode(ret, (uint256));
+    function _tryStaticUint(address target, bytes memory callData) internal view returns (uint256 val, bool ok) {
+        bytes memory ret;
+        (ok, ret) = target.staticcall(callData);
+        if (ok && ret.length >= 32) {
+            val = abi.decode(ret, (uint256));
+        } else {
+            ok = false;
+        }
     }
 
     function _approve(address token, address spender, uint256 amount) internal {
@@ -463,28 +470,30 @@ contract SaturnBackstopVault {
         return (amt * (dur - elapsed)) / dur;
     }
 
-    function _ptValueUsdat(uint256 ptBal, address oracle, bool softFail) internal view returns (uint256) {
-        if (ptBal == 0) return 0;
+    function _ptValueUsdat(uint256 ptBal, address oracle, bool softFail)
+        internal
+        view
+        returns (uint256 val, bool fellBack)
+    {
+        if (ptBal == 0) return (0, false);
         if (!softFail) {
-            return (ptBal * IMorphoOraclePrice(oracle).price()) / ORACLE_PRICE_SCALE;
+            return ((ptBal * IMorphoOraclePrice(oracle).price()) / ORACLE_PRICE_SCALE, false);
         }
-        // Combined STRC exposure < max(dustFloor, 5 bps of vault cash) degrades gracefully during weekend oracle freezes
-        return (ptBal * _tryStaticUint(oracle, abi.encodeCall(IMorphoOraclePrice.price, ()))) / ORACLE_PRICE_SCALE;
+        (uint256 p, bool ok) = _tryStaticUint(oracle, abi.encodeCall(IMorphoOraclePrice.price, ()));
+        return ((ptBal * p) / ORACLE_PRICE_SCALE, !ok);
     }
 
-    function _susdatValueUsdat(uint256 shares, bool softFail) internal view returns (uint256) {
-        if (shares == 0) return 0;
-        if (!softFail) return IStakedUSDatVault(SUSDAT).previewRedeem(shares);
-        return _tryStaticUint(SUSDAT, abi.encodeCall(IStakedUSDatVault.previewRedeem, (shares)));
+    function _susdatValueUsdat(uint256 shares, bool softFail) internal view returns (uint256 val, bool fellBack) {
+        if (shares == 0) return (0, false);
+        if (!softFail) return (IStakedUSDatVault(SUSDAT).previewRedeem(shares), false);
+        (uint256 v, bool ok) = _tryStaticUint(SUSDAT, abi.encodeCall(IStakedUSDatVault.previewRedeem, (shares)));
+        return (v, !ok);
     }
 
-    /// @notice Gross mark-to-market NAV before subtracting unvested anti-JIT profit.
-    /// @dev Uses internal tracked balances for sUSDat, USDat, USDT, and held PTs so unsolicited donations
-    ///      (including depegged USDat/PT-USDat or small self-liquidations) can never inflate NAV or brick weekend freezes.
-    function grossAssets() public view returns (uint256 total) {
+    function _grossNavState() internal view returns (uint256 total, bool depositUnsafeFallback) {
         total = liquidUsdc() + trackedUsdt;
-        uint256 usdatTotal = trackedUsdat
-            + _ptValueUsdat(trackedPtUsdat, PT_USDAT_USDC_ORACLE, trackedPtUsdat < MIN_PT_REMAINDER);
+        (uint256 ptUsdVal,) = _ptValueUsdat(trackedPtUsdat, PT_USDAT_USDC_ORACLE, trackedPtUsdat < MIN_PT_REMAINDER);
+        uint256 usdatTotal = trackedUsdat + ptUsdVal;
 
         uint256 pendingShares;
         uint256 cancelledSusdat;
@@ -523,19 +532,28 @@ contract SaturnBackstopVault {
         if (strcDustCap < minFloor) strcDustCap = minFloor;
         bool strcSoftFail = combinedStrc < strcDustCap;
 
-        usdatTotal += _ptValueUsdat(trackedPtSusdat, PT_SUSDAT_USDC_ORACLE, strcSoftFail)
-            + _susdatValueUsdat(totalSusdat, strcSoftFail);
+        (uint256 ptSusVal, bool ptFb) = _ptValueUsdat(trackedPtSusdat, PT_SUSDAT_USDC_ORACLE, strcSoftFail);
+        (uint256 susVal, bool susFb) = _susdatValueUsdat(totalSusdat, strcSoftFail);
+        usdatTotal += ptSusVal + susVal;
+        // Decouple deposit pricing from >$10-$15 weekend soft-fail: withdrawals stay live up to 5 bps,
+        // while deposits fail closed so attackers cannot buy shares at a $0-fallback NAV before Monday open!
+        depositUnsafeFallback = (ptFb || susFb) && combinedStrc >= minFloor;
 
         if (usdatTotal != 0) {
             total += _scaleUsdat(usdatTotal, _usdatEma());
         }
     }
 
+    /// @notice Gross mark-to-market NAV before subtracting unvested anti-JIT profit.
+    /// @dev Uses internal tracked balances for sUSDat, USDat, USDT, and held PTs so unsolicited donations
+    ///      (including depegged USDat/PT-USDat or small self-liquidations) can never inflate NAV or brick weekend freezes.
+    function grossAssets() public view returns (uint256 total) {
+        (total,) = _grossNavState();
+    }
+
     function _ptDepositUplift() internal view returns (uint256 uplift) {
         uint256 ptBal = trackedPtSusdat;
-        uint256 dustUsd = (liquidUsdc() + trackedUsdt) / 2_000;
-        uint256 ptDust = dustUsd > MIN_PT_REMAINDER ? dustUsd : MIN_PT_REMAINDER;
-        if (ptBal < ptDust) return 0;
+        if (ptBal < MIN_PT_REMAINDER) return 0;
         uint256 oracleVal = (ptBal * IMorphoOraclePrice(PT_SUSDAT_USDC_ORACLE).price()) / ORACLE_PRICE_SCALE;
         (, int256 twapPrice,,,) = IChainlinkFeed(PENDLE_SUSDAT_TWAP_ORACLE).latestRoundData();
         if (twapPrice > 0) {
@@ -561,10 +579,12 @@ contract SaturnBackstopVault {
         return (shares * (totalAssets() + VIRTUAL_ASSETS)) / (totalSupply + VIRTUAL_SHARES);
     }
 
-    /// @notice Prices new deposits against manipulation-resistant `grossAssets() + _ptDepositUplift()` (EMA-only,
-    ///         no single-block spot oracle that flash-loans could sandwich against EOA depositors).
+    /// @notice Prices new deposits against manipulation-resistant `grossAssets() + _ptDepositUplift()` (EMA-only),
+    ///         failing closed if STRC oracle fallback zeroed >=$10-$15 of STRC exposure during a weekend freeze.
     function previewDeposit(uint256 assets) public view returns (uint256) {
-        return (assets * (totalSupply + VIRTUAL_SHARES)) / (grossAssets() + _ptDepositUplift() + VIRTUAL_ASSETS);
+        (uint256 gross, bool depositUnsafeFallback) = _grossNavState();
+        if (depositUnsafeFallback) revert InsufficientOutput(0, 1);
+        return (assets * (totalSupply + VIRTUAL_SHARES)) / (gross + _ptDepositUplift() + VIRTUAL_ASSETS);
     }
 
     function previewRedeem(uint256 shares) external view returns (uint256) {
@@ -578,7 +598,7 @@ contract SaturnBackstopVault {
         uint256 aBal = _bal(AAVE_ETH_USDC);
         uint256 poolCash = IERC20(USDC).balanceOf(AAVE_ETH_USDC);
         uint256 avail = idle + (aBal < poolCash ? aBal : poolCash);
-        if (lastDep == 0 || block.timestamp >= lastDep + PROFIT_VESTING_PERIOD) return avail;
+        if (block.number > lastInstantExitBlock && (lastDep == 0 || block.timestamp >= lastDep + PROFIT_VESTING_PERIOD)) return avail;
         uint256 nav = grossAssets();
         uint256 liq = liquidUsdc();
         if (liq >= nav) return avail;
@@ -636,9 +656,9 @@ contract SaturnBackstopVault {
             uint256 utilAfter = nav == 0 ? BPS : ((illiquid + claimUsd) * BPS) / nav;
             if (utilAfter > BPS) utilAfter = BPS;
             uint256 effUtil = (utilBefore + utilAfter) / 2;
-            uint256 slope = effUtil >= MAX_INSTANT_EXIT_UTIL_BPS
+            uint256 slope = effUtil >= MAX_REQUESTED_EXIT_UTIL_BPS
                 ? (MAX_QUEUE_DISCOUNT_BPS - BASE_QUEUE_DISCOUNT_BPS)
-                : ((MAX_QUEUE_DISCOUNT_BPS - BASE_QUEUE_DISCOUNT_BPS) * effUtil) / MAX_INSTANT_EXIT_UTIL_BPS;
+                : ((MAX_QUEUE_DISCOUNT_BPS - BASE_QUEUE_DISCOUNT_BPS) * effUtil) / MAX_REQUESTED_EXIT_UTIL_BPS;
             discountBps = BASE_QUEUE_DISCOUNT_BPS + slope;
         } else {
             revert InvalidNftStatus(status);
@@ -658,7 +678,7 @@ contract SaturnBackstopVault {
         if (shares == 0) revert InvalidAmount();
 
         _safeTransferFrom(USDC, msg.sender, address(this), assets);
-        _trySupplyToAave(assets);
+        _trySupplyToAave(_bal(USDC));
 
         lastDepositTimestamp[receiver] = block.timestamp;
         totalSupply += shares;
@@ -704,7 +724,7 @@ contract SaturnBackstopVault {
 
     function _enforceWithdrawalReserve(address owner, uint256 assets) internal view {
         uint256 lastDep = lastDepositTimestamp[owner];
-        if (lastDep == 0 || block.timestamp >= lastDep + PROFIT_VESTING_PERIOD) return;
+        if (block.number > lastInstantExitBlock && (lastDep == 0 || block.timestamp >= lastDep + PROFIT_VESTING_PERIOD)) return;
         uint256 navBefore = grossAssets();
         uint256 liqBefore = liquidUsdc();
         uint256 navAfter = navBefore > assets ? navBefore - assets : 0;
@@ -994,9 +1014,14 @@ contract SaturnBackstopVault {
         uint256 navAfter = navBefore + gain;
         uint256 liqAfter = avail - usdcPaid;
         uint256 projectedUtilBps = navAfter == 0 ? BPS : ((navAfter - liqAfter) * BPS) / navAfter;
-        if (projectedUtilBps > MAX_INSTANT_EXIT_UTIL_BPS) {
-            revert UtilizationLimitExceeded(projectedUtilBps, MAX_INSTANT_EXIT_UTIL_BPS);
+        uint256 maxUtil = status == uint8(IWithdrawalQueue.RequestStatus.Requested)
+            ? MAX_REQUESTED_EXIT_UTIL_BPS
+            : MAX_INSTANT_EXIT_UTIL_BPS;
+        if (projectedUtilBps > maxUtil) {
+            revert UtilizationLimitExceeded(projectedUtilBps, maxUtil);
         }
+        // Block same-tx & same-block Flashbots bundle bypass where a 24h-seasoned LP sells an NFT and immediately redeems all liquidity
+        lastInstantExitBlock = block.number;
 
         if (status == uint8(IWithdrawalQueue.RequestStatus.Requested)) {
             // Reserve 48 of 64 NFT slots strictly for Morpho liquidations
@@ -1184,7 +1209,7 @@ contract SaturnBackstopVault {
         if (usdcOut < floorOut) revert InsufficientOutput(usdcOut, floorOut);
 
         _reconcileUsdatUnwind(usdatAmount, usdcOut);
-        _trySupplyToAave(usdcOut);
+        _trySupplyToAave(_bal(USDC));
         emit UsdatUnwoundViaCurve(usdatAmount, usdcOut);
     }
 
@@ -1199,7 +1224,7 @@ contract SaturnBackstopVault {
         if (usdcIn == 0) revert InvalidAmount();
         _safeTransferFrom(USDC, msg.sender, address(this), usdcIn);
         _reconcileUsdatUnwind(usdatAmount, usdcIn);
-        _trySupplyToAave(usdcIn);
+        _trySupplyToAave(_bal(USDC));
 
         USDAT.safeTransfer(msg.sender, usdatAmount);
         emit UsdatFilledForUsdc(msg.sender, usdatAmount, usdcIn);

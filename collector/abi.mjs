@@ -40,13 +40,17 @@ export const SELECTORS = {
   tokenByIndex: "0x4f6ccce7",
   requests: "0x81d12c58",
   isWhitelistEnabled: "0x184d69ab",
+  swapExactPtForTokenStatic: "0x31562d05",
+  swapExactTokenForPtStatic: "0x26e44ccf",
 };
 
 export const KNOWN_ERRORS = {
   "0xc7f602ab": "FeedDeviation()",
+  "0x6574609c": "StalePrice()",
   "0x19abf40e": "StaleReferencePrice()",
   "0x3ee5aeb5": "AssetPaused()",
   "0x82b42900": "Unauthorized()",
+  "0xfc68d09e": "MarketProportionTooHigh()",
 };
 
 export function padUint(val) {

@@ -390,9 +390,26 @@
           <div style="margin-top:12px; padding-top:10px; border-top:1px solid var(--border);">
             <div style="display:flex; justify-content:space-between; align-items:center; gap:8px; font-size:11.5px; margin-bottom:6px;">
               <span style="color:var(--muted); font-family:var(--mono);" id="hist-summary">Rolling Uptime Ledger: loading…</span>
-              <a href="./history.jsonl" target="_blank" rel="noopener noreferrer" style="font-family:var(--mono); font-size:11px;">history.jsonl ↗</a>
+              <a href="./history.jsonl" target="_blank" rel="noopener noreferrer" style="font-family:var(--mono); font-size:11px;">raw .jsonl ↗</a>
             </div>
             <div id="hist-ticks" style="display:flex; gap:3px; height:16px; align-items:stretch;"></div>
+            <details style="margin-top:8px;">
+              <summary id="hist-table-summary" style="cursor:pointer; font-size:11px; color:var(--muted); font-family:var(--mono);">Inspect 6h checkpoint table ▾</summary>
+              <div class="table-wrap" style="margin-top:6px; max-height:180px; overflow-y:auto;">
+                <table style="font-size:11px;">
+                  <thead>
+                    <tr>
+                      <th>UTC Time</th>
+                      <th class="num">Block</th>
+                      <th class="num">Oracle</th>
+                      <th class="num">NAV</th>
+                      <th class="num">Curve USDC (sUS / US)</th>
+                    </tr>
+                  </thead>
+                  <tbody id="hist-tbody"></tbody>
+                </table>
+              </div>
+            </details>
           </div>
         </div>
 
@@ -441,7 +458,7 @@
       <div class="section-head">
         <div>
           <h2>5. Realistic Looping &amp; Carry Simulator (Enforces Idle Caps, IRM Kink, Oracle Haircut &amp; Exit Slippage)</h2>
-          <div class="hint">Models post-trade AdaptiveCurveIRM borrow spikes, oracle-vs-spot haircuts, live Pendle AMM + Curve exit curves, and weekend STRC gap shocks (15bp PT entry estimate)</div>
+          <div class="hint">Models post-trade AdaptiveCurveIRM borrow spikes, oracle-vs-spot haircuts, pure on-chain PendleRouterStatic AMM entry/exit + Curve quotes, and weekend STRC gap shocks</div>
         </div>
         <div style="display:flex; gap:6px; flex-wrap:wrap;">
           <button class="btn active" id="sim-exit-curve" onclick="setSimExitMode('curve')">Instant Curve Exit</button>
@@ -513,14 +530,14 @@
     <details class="section card" style="padding:14px 18px;">
       <summary style="cursor:pointer; list-style:none; display:flex; flex-wrap:wrap; justify-content:space-between; align-items:center; gap:10px;">
         <div>
-          <strong style="font-size:13px;">Engineering R&amp;D Reference Contracts (Undeployed · Unaudited · 46/46 Live Mainnet Fork-Tested)</strong>
+          <strong style="font-size:13px;">Engineering R&amp;D Reference Contracts (Undeployed · Unaudited · 47/47 Live Mainnet Fork-Tested)</strong>
           <div style="font-size:11.5px; color:var(--muted); margin-top:2px;">Open-source Solidity reference architectures verified in Foundry fork CI — click to view source links (not live deployed TVL).</div>
         </div>
-        <span class="badge neutral">R&amp;D Reference · 46/46 Fork Proofs ▾</span>
+        <span class="badge neutral">R&amp;D Reference · 47/47 Fork Proofs ▾</span>
       </summary>
       <div style="display:flex; gap:8px; flex-wrap:wrap; margin-top:12px; padding-top:10px; border-top:1px solid var(--border);">
         <a class="badge neutral" href="https://github.com/CruzMolina/saturn-liquidity-proof/blob/main/contracts/src/SaturnMorphoLiquidator.sol" target="_blank" rel="noopener noreferrer">SaturnMorphoLiquidator.sol (15/15 Fork) ↗</a>
-        <a class="badge neutral" href="https://github.com/CruzMolina/saturn-liquidity-proof/blob/main/contracts/src/SaturnBackstopVault.sol" target="_blank" rel="noopener noreferrer">SaturnBackstopVault.sol (31/31 Fork) ↗</a>
+        <a class="badge neutral" href="https://github.com/CruzMolina/saturn-liquidity-proof/blob/main/contracts/src/SaturnBackstopVault.sol" target="_blank" rel="noopener noreferrer">SaturnBackstopVault.sol (32/32 Fork) ↗</a>
         <a class="badge neutral" href="https://github.com/CruzMolina/saturn-liquidity-proof/blob/main/bot/monitor.mjs" target="_blank" rel="noopener noreferrer">Read-Only Morpho Monitor (bot/monitor.mjs) ↗</a>
       </div>
     </details>
@@ -756,7 +773,11 @@
         const hfColor = isTightHf ? "color: var(--amber); font-weight:700;" : "";
         const oracleHaircut =
           m.oracleVsNavPct !== null
-            ? `<span style="color:${m.oracleVsNavPct < -1 ? "var(--cyan)" : "var(--dim)"};"> (${m.oracleVsNavPct > 0 ? "+" : ""}${m.oracleVsNavPct}%)</span>`
+            ? `<span style="color:${m.oracleVsNavPct < -1 ? "var(--cyan)" : "var(--dim)"};" title="${m.oracleBasisNote || ""}"> (${m.oracleVsNavPct > 0 ? "+" : ""}${m.oracleVsNavPct}%)</span>`
+            : "";
+        const oracleNoteSub =
+          m.collateralKind === "PT-USDat"
+            ? `<div style="font-size:10px;color:var(--dim);" title="${m.oracleBasisNote || "Pendle 900s PT-to-USDat TWAP; assumes 1 USDat = $1"}">vs $1 par · USDat=$1</div>`
             : "";
 
         const morphoUrl = `https://app.morpho.org/ethereum/market/${m.marketId}`;
@@ -805,7 +826,7 @@
               <div style="font-weight:600;"><a href="${morphoUrl}" target="_blank" rel="noopener noreferrer" style="color:var(--text);">${m.label} ↗</a></div>
               <div style="font-size:11px;color:var(--dim);font-family:var(--mono);"><a href="${oracleUrl}" target="_blank" rel="noopener noreferrer">oracle ${m.oracleAddress.slice(0, 8)}…</a>${m.daysToExpiry !== null ? ` · exp ${m.daysToExpiry}d` : ""}</div>
             </td>
-            <td class="num">${m.oraclePriceUsd ? "$" + m.oraclePriceUsd.toFixed(4) : "—"}${oracleHaircut}</td>
+            <td class="num" title="${m.oracleBasisNote || ""}">${m.oraclePriceUsd ? "$" + m.oraclePriceUsd.toFixed(4) : "—"}${oracleHaircut}${oracleNoteSub}</td>
             <td class="num">${m.lltvPct}% <span style="color:var(--dim);">/ ${m.liquidationBonusBps}bp</span>${effSub}</td>
             <td class="num">${fmtUsd(m.supplyUsd)} <span style="color:var(--dim);">/</span> ${fmtUsd(m.borrowUsd)}</td>
             <td class="num">
@@ -946,8 +967,9 @@
           ? `Headroom before FeedDeviation() freeze: +${oracle.headroomBps} bps`
           : `EXCEEDED by ${Math.abs(oracle.headroomBps).toFixed(2)} bps — Morpho oracle frozen`;
 
+      const primAgeColor = oracle.primaryAgeSec > 3600 ? "var(--amber)" : "var(--muted)";
       document.getElementById("kv-primary").innerHTML =
-        `<a href="https://etherscan.io/address/${oracle.primaryFeed}" target="_blank" rel="noopener noreferrer" style="color:var(--text);">$${oracle.primaryPriceUsd.toFixed(4)}</a> <span style="color:var(--muted);font-size:12px;">(${fmtAge(oracle.primaryAgeSec)})</span>`;
+        `<a href="https://etherscan.io/address/${oracle.primaryFeed}" target="_blank" rel="noopener noreferrer" style="color:var(--text);">$${oracle.primaryPriceUsd.toFixed(4)}</a> <span style="color:${primAgeColor};font-size:12px;">(${fmtAge(oracle.primaryAgeSec)}${oracle.primaryAgeSec > 3600 ? " stale" : ""})</span>`;
       document.getElementById("kv-reference").innerHTML =
         `<a href="https://etherscan.io/address/${oracle.referenceFeed}" target="_blank" rel="noopener noreferrer" style="color:var(--text);">$${oracle.referencePriceUsd.toFixed(4)}</a> <span style="color:var(--muted);font-size:12px;">(${fmtAge(oracle.referenceAgeSec)})</span>`;
       document.getElementById("kv-staleness").textContent =
@@ -966,9 +988,9 @@
         const t1 = new Date(HISTORY[HISTORY.length - 1].ts).getTime();
         const spanHrs = Number.isFinite(t1 - t0) && t1 > t0 ? Math.max(1, Math.round((t1 - t0) / 3600000)) : 0;
         const spanLabel = spanHrs >= 48 ? `${(spanHrs / 24).toFixed(1)}d` : `${spanHrs}h`;
-        const histPrefix = spanHrs < 168 ? "6h Monitoring Log" : "Rolling 6h Oracle Uptime";
+        const histPrefix = spanHrs < 168 ? "Early Telemetry" : "Rolling 6h Oracle Uptime";
         histSumEl.innerHTML =
-          `${histPrefix} (<span style="color:var(--text);">${spanLabel}</span>${spanHrs < 168 ? ", building 30d history" : ""}): <strong style="color:${freezeCount === 0 ? "var(--green)" : "var(--amber)"};">${okCount}/${HISTORY.length} 6h slots OK</strong> · ${freezeCount} freeze${freezeCount === 1 ? "" : "s"} · peak ${maxDev.toFixed(1)} bp`;
+          `${histPrefix} (<span style="color:var(--text);">${spanLabel}</span>${spanHrs < 168 ? ", building 30d log" : ""}): <strong style="color:${freezeCount === 0 ? "var(--green)" : "var(--amber)"};">${okCount}/${HISTORY.length} 6h slots OK</strong> · ${freezeCount} freeze${freezeCount === 1 ? "" : "s"} · peak ${maxDev.toFixed(1)} bp`;
         const recent = HISTORY.slice(-48);
         const padSlots = Math.max(0, 48 - recent.length);
         const filledHtml = recent
@@ -986,6 +1008,19 @@
           `<div title="Future 6h checkpoint slot (building 30d history)" style="flex:1; min-width:4px; border-radius:2px; background:rgba(148,163,184,0.12);"></div>`
         ).join("");
         histTicksEl.innerHTML = filledHtml + emptyHtml;
+        const histTbody = document.getElementById("hist-tbody");
+        if (histTbody) {
+          document.getElementById("hist-table-summary").textContent =
+            `Inspect 6h checkpoint table (${HISTORY.length} logged) ▾`;
+          histTbody.innerHTML = [...HISTORY].reverse().slice(0, 24).map((h) => `
+            <tr>
+              <td style="font-family:var(--mono);">${(h.ts || "").slice(5, 16).replace("T", " ")}</td>
+              <td class="num" style="font-family:var(--mono);">#${h.block ?? "—"}</td>
+              <td class="num" style="color:${!h.oracleHealthy ? "var(--red)" : (h.deviationBps ?? 0) >= 70 ? "var(--amber)" : "var(--green)"};">${h.oracleHealthy ? "OK" : "FROZEN"} (${h.deviationBps ?? "—"}bp)</td>
+              <td class="num">$${h.navUsd ? Number(h.navUsd).toFixed(4) : "—"}</td>
+              <td class="num">${fmtUsd(h.curveSusUsdc)} / ${fmtUsd(h.curveUsdUsdc)}</td>
+            </tr>`).join("");
+        }
       } else {
         histSumEl.textContent = "Rolling Uptime Ledger: accumulating 6h checkpoints…";
         histTicksEl.innerHTML = "";
@@ -1370,11 +1405,21 @@
         !isQueueExit && m.pendleImpactQuotes && m.pendleImpactQuotes.length > 0
           ? interpolateSlippageBps(m.pendleImpactQuotes, totalCollat)
           : 0;
+      const maxQuotedPendleEntryUsd =
+        m.collateralKind.startsWith("PT") && m.pendleEntryQuotes && m.pendleEntryQuotes.length > 0
+          ? m.pendleEntryQuotes[m.pendleEntryQuotes.length - 1].notionalUsd
+          : null;
+      const exceedsQuotedPendleEntry = maxQuotedPendleEntryUsd !== null && totalCollat > maxQuotedPendleEntryUsd;
       const curveInstantSlipBps = interpolateSlippageBps(targetCurvePool.quotes, totalCollat);
       const exitSlipBps = isQueueExit
         ? (isSusUnderlying ? (SNAP.vault.redemptionFeeBps ?? 10) + usdatToUsdcExitBps : usdatToUsdcExitBps)
         : pendleExitBps + curveInstantSlipBps;
-      const entryFrictionBps = m.collateralKind === "sUSDat" ? (SNAP.vault.depositFeeBps ?? 0) : 15;
+      const entryFrictionBps =
+        m.collateralKind === "sUSDat"
+          ? (SNAP.vault.depositFeeBps ?? 0)
+          : (m.pendleEntryQuotes && m.pendleEntryQuotes.length > 0
+              ? interpolateSlippageBps(m.pendleEntryQuotes, totalCollat)
+              : 15);
       const roundTripBps = entryFrictionBps + exitSlipBps;
 
       const netApy = yApy * lev - postBorrowApy * (lev - 1);
@@ -1400,8 +1445,14 @@
       } else if (postUtil > 0.9 && totalBorrow > 0) {
         warnings.push(`IRM KINK TRIGGERED: Trade pushes utilization to ${(postUtil * 100).toFixed(1)}% (>90% target), raising borrow APY from ${preBorrowApy.toFixed(2)}% → ${postBorrowApy.toFixed(2)}%.`);
       }
+      if (exceedsQuotedPendleEntry) {
+        warnings.push(`EXCEEDS PENDLE AMM ENTRY DEPTH: ${fmtUsd(totalCollat)} exceeds max live pure-AMM Pendle entry quote (${fmtUsd(maxQuotedPendleEntryUsd)}) — buying size on Pendle AMM alone will hit steeper slippage or MarketProportionTooHigh (split via Pendle limit orders or mint PT directly).`);
+      }
       if (exceedsQuotedPendle) {
-        warnings.push(`EXCEEDS QUOTED PENDLE AMM DEPTH: ${fmtUsd(totalCollat)} exceeds max live Pendle quote (${fmtUsd(maxQuotedPendleUsd)}) — real Pendle AMM exit impact scales sharply higher above quoted depth (switch to Maturity → Curve to avoid Pendle AMM exit).`);
+        warnings.push(`EXCEEDS QUOTED PENDLE AMM EXIT DEPTH: ${fmtUsd(totalCollat)} exceeds max live pure-AMM Pendle exit quote (${fmtUsd(maxQuotedPendleUsd)}) — real Pendle AMM exit impact scales sharply higher above quoted depth (switch to Maturity → Curve to avoid Pendle AMM exit).`);
+      }
+      if (isQueueExit && isSusUnderlying && lev > 1) {
+        warnings.push(`ASYNC QUEUE LEVERAGE NOTE: Unwinding a ${lev.toFixed(1)}x leveraged ${m.collateralKind} loop via WithdrawalQueueERC721 requires fronting external USDC to repay Morpho debt first (or incurring Morpho borrow carry while waiting for queue settlement).`);
       }
       if (exceedsCurveUsdc) {
         const poolLabel = isQueueCurve || !isSusUnderlying ? "USDat/USDC" : "sUSDat/USDC";
