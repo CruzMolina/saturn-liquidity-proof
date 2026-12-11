@@ -225,14 +225,14 @@
         <div class="logo">S</div>
         <div>
           <h1>Saturn Market Structure &amp; Risk Monitor</h1>
-          <div class="sub" id="hdr-sub">Scheduled 6h Ethereum snapshot · verifiable exit depth, per-market Morpho liquidation proof &amp; oracle telemetry</div>
+          <div class="sub" id="hdr-sub">Scheduled 3h Ethereum snapshot · verifiable exit depth, per-market Morpho liquidation proof &amp; oracle telemetry</div>
         </div>
       </div>
       <div class="meta-bar">
         <span class="pill" id="pill-block">Block #—</span>
         <span class="pill" id="pill-oracle"><span class="dot" id="dot-oracle"></span><span id="txt-oracle">Loading...</span></span>
         <button class="btn" id="btn-refresh" onclick="refreshLive()" style="display:none;">↻ Refresh Live</button>
-        <a class="pill" id="link-actions" href="https://github.com/CruzMolina/saturn-liquidity-proof/actions/workflows/daily-proof.yml" target="_blank" rel="noopener noreferrer" style="display:none; color:var(--text);">⏱ 6h Actions Snapshot ↗</a>
+        <a class="pill" id="link-actions" href="https://github.com/CruzMolina/saturn-liquidity-proof/actions/workflows/daily-proof.yml" target="_blank" rel="noopener noreferrer" style="display:none; color:var(--text);">⏱ 3h Actions Snapshot ↗</a>
       </div>
     </div>
 
@@ -530,21 +530,21 @@
     <details class="section card" style="padding:14px 18px;">
       <summary style="cursor:pointer; list-style:none; display:flex; flex-wrap:wrap; justify-content:space-between; align-items:center; gap:10px;">
         <div>
-          <strong style="font-size:13px;">Engineering R&amp;D Reference Contracts (Undeployed · Unaudited · 54/54 Live Mainnet Fork-Tested)</strong>
+          <strong style="font-size:13px;">Engineering R&amp;D Reference Contracts (Undeployed · Unaudited · 60/60 Live Mainnet Fork-Tested)</strong>
           <div style="font-size:11.5px; color:var(--muted); margin-top:2px;">Open-source Solidity reference architectures verified in Foundry fork CI; click to view source links (not live deployed TVL).</div>
         </div>
-        <span class="badge neutral">R&amp;D Reference · 54/54 Fork Proofs ▾</span>
+        <span class="badge neutral">R&amp;D Reference · 60/60 Fork Proofs ▾</span>
       </summary>
       <div style="display:flex; gap:8px; flex-wrap:wrap; margin-top:12px; padding-top:10px; border-top:1px solid var(--border);">
-        <a class="badge neutral" href="https://github.com/CruzMolina/saturn-liquidity-proof/blob/main/contracts/src/SaturnMorphoLiquidator.sol" target="_blank" rel="noopener noreferrer">SaturnMorphoLiquidator.sol (15/15 Fork) ↗</a>
-        <a class="badge neutral" href="https://github.com/CruzMolina/saturn-liquidity-proof/blob/main/contracts/src/SaturnBackstopVault.sol" target="_blank" rel="noopener noreferrer">SaturnBackstopVault.sol (39/39 Fork) ↗</a>
+        <a class="badge neutral" href="https://github.com/CruzMolina/saturn-liquidity-proof/blob/main/contracts/src/SaturnMorphoLiquidator.sol" target="_blank" rel="noopener noreferrer">SaturnMorphoLiquidator.sol (16/16 Fork) ↗</a>
+        <a class="badge neutral" href="https://github.com/CruzMolina/saturn-liquidity-proof/blob/main/contracts/src/SaturnBackstopVault.sol" target="_blank" rel="noopener noreferrer">SaturnBackstopVault.sol (44/44 Fork) ↗</a>
         <a class="badge neutral" href="https://github.com/CruzMolina/saturn-liquidity-proof/blob/main/bot/monitor.mjs" target="_blank" rel="noopener noreferrer">Read-Only Morpho Monitor (bot/monitor.mjs) ↗</a>
       </div>
     </details>
 
     <div class="footer">
       <div>
-        <strong>Verify locally:</strong> <code>npm run collect</code> · <code>forge test --fork-url https://ethereum-rpc.publicnode.com -vv</code> · <code>npm run monitor</code> · <a href="https://github.com/CruzMolina/saturn-liquidity-proof" target="_blank" rel="noopener noreferrer">GitHub Repo ↗</a>
+        <strong>Verify locally:</strong> <code>npm run collect</code> · <code>forge test --fork-url https://ethereum-rpc.publicnode.com --threads 2 -vv</code> · <code>npm run monitor</code> · <a href="https://github.com/CruzMolina/saturn-liquidity-proof" target="_blank" rel="noopener noreferrer">GitHub Repo ↗</a>
       </div>
       <div id="footer-disclaimer"></div>
     </div>
@@ -606,6 +606,24 @@
       const coeff = u > 0.9 ? 3 : 0.75;
       const rSec = rateAtTargetPerSec * (1 + coeff * err);
       return (Math.exp(rSec * 31536000) - 1) * 100;
+    }
+
+    // Solve exact pre-kink borrow headroom where post-trade Morpho AdaptiveCurveIRM borrow APY stays <= yieldApy - minCarryPct
+    function maxPositiveCarryPreKinkUsd(m, yieldApyPct, minCarryPct) {
+      const supply = m.supplyUsd || 0;
+      const borrow = m.borrowUsd || 0;
+      const rawPreKink = Math.max(0, supply * 0.9 - borrow);
+      if (rawPreKink <= 0 || yieldApyPct == null) return 0;
+      const maxBorrowApyPct = yieldApyPct - minCarryPct;
+      if (maxBorrowApyPct <= 0) return 0;
+      if (m.rateAtTargetPerSec && m.rateAtTargetPerSec > 0) {
+        const rMaxSec = Math.log(1 + maxBorrowApyPct / 100) / 31536000;
+        const ratio = rMaxSec / m.rateAtTargetPerSec;
+        if (ratio <= 0.25) return 0;
+        const uMax = ratio >= 1.0 ? 0.9 : ((ratio - 0.25) / 0.75) * 0.9;
+        return Math.max(0, Math.min(rawPreKink, supply * uMax - borrow));
+      }
+      return m.borrowApyPct != null && yieldApyPct - m.borrowApyPct >= minCarryPct ? rawPreKink : 0;
     }
 
     function interpolateSlippageBps(quotes, sizeUsd) {
@@ -671,8 +689,11 @@
       const dot = document.getElementById("dot-oracle");
       const txtOracle = document.getElementById("txt-oracle");
       if (oracle.healthy) {
-        dot.className = oracle.deviationBps > 70 ? "dot warn" : "dot";
-        txtOracle.textContent = `Oracle OK (${oracle.deviationBps}/${oracle.deviationLimitBps} bps)`;
+        const nearTrip = (oracle.deviationBps || 0) >= 70;
+        dot.className = nearTrip ? "dot warn" : "dot";
+        txtOracle.textContent = nearTrip
+          ? `Oracle Near Tripwire (${oracle.deviationBps}/${oracle.deviationLimitBps} bps)`
+          : `Oracle OK (${oracle.deviationBps}/${oracle.deviationLimitBps} bps)`;
       } else {
         dot.className = "dot err";
         txtOracle.textContent = `Oracle ${oracle.statusText}`;
@@ -706,21 +727,26 @@
       const pSusForKpi = pendleMarkets.find((p) => p.name === "sUSDat");
       const pUsdForKpi = pendleMarkets.find((p) => p.name === "USDat");
       const preKinkOfKpi = (m) => Math.max(0, (m.supplyUsd || 0) * 0.9 - (m.borrowUsd || 0));
-      // Require >= +50 bps annualized carry spread so sub-breakeven markets (e.g. +15bp/yr = ~1.4bp over 34d) are not
-      // inflated into usable positive-carry headroom.
+      // Solve exact post-IRM utilization where borrow APY stays >= +50 bps below PT implied APY
+      // (prevents pre-trade low-util borrow rates from overstating headroom when rateAtTarget > PT implied APY).
       const MIN_NET_CARRY_PCT = 0.5;
       const ptUsableCarryMarkets = primaryForKpi
         .filter((m) => {
           if (!m.collateralKind.startsWith("PT")) return false;
           const ptY = m.collateralKind === "PT-sUSDat" ? pSusForKpi?.impliedApyPct : pUsdForKpi?.impliedApyPct;
-          return ptY != null && m.borrowApyPct != null && ptY - m.borrowApyPct >= MIN_NET_CARRY_PCT;
+          return maxPositiveCarryPreKinkUsd(m, ptY, MIN_NET_CARRY_PCT) >= 1000;
         })
         .map((m) => {
           const ptY = m.collateralKind === "PT-sUSDat" ? pSusForKpi.impliedApyPct : pUsdForKpi.impliedApyPct;
+          const usableUsd = maxPositiveCarryPreKinkUsd(m, ptY, MIN_NET_CARRY_PCT);
+          const rawPreKink = preKinkOfKpi(m);
+          const irmCapped = rawPreKink > usableUsd + 1000;
+          const uCapPct = m.supplyUsd > 0 ? Math.round(((m.borrowUsd + usableUsd) / m.supplyUsd) * 100) : 90;
           return {
             short: m.collateralKind === "PT-sUSDat" ? "PT-sUSDat" : `PT-USDat/${m.loanSymbol}`,
-            preKink: preKinkOfKpi(m),
-            spreadBps: Math.round((ptY - m.borrowApyPct) * 100),
+            preKink: usableUsd,
+            spreadBps: m.borrowApyPct != null ? Math.round((ptY - m.borrowApyPct) * 100) : 0,
+            irmCapTag: irmCapped ? `≤${uCapPct}%u` : "",
           };
         });
       const ptPosCarryPreKinkUsd = ptUsableCarryMarkets.reduce((acc, x) => acc + x.preKink, 0);
@@ -728,14 +754,14 @@
         .filter((m) => {
           if (!m.collateralKind.startsWith("PT")) return false;
           const ptY = m.collateralKind === "PT-sUSDat" ? pSusForKpi?.impliedApyPct : pUsdForKpi?.impliedApyPct;
-          return ptY != null && m.borrowApyPct != null && ptY - m.borrowApyPct < MIN_NET_CARRY_PCT && preKinkOfKpi(m) >= 5000;
+          return ptY != null && m.borrowApyPct != null && maxPositiveCarryPreKinkUsd(m, ptY, MIN_NET_CARRY_PCT) < 1000 && preKinkOfKpi(m) >= 5000;
         })
         .map((m) => {
           const ptY = m.collateralKind === "PT-sUSDat" ? pSusForKpi.impliedApyPct : pUsdForKpi.impliedApyPct;
           const sp = Math.round((ptY - m.borrowApyPct) * 100);
           return `${m.collateralKind === "PT-sUSDat" ? "PT-sUSDat" : `PT-USDat/${m.loanSymbol}`} ${sp >= 0 ? "+" : ""}${sp}bp (<cost)`;
         });
-      const ptSusPreKink = ptSusKpi ? preKinkOfKpi(ptSusKpi) : 0;
+      const ptSusPreKink = ptSusKpi ? maxPositiveCarryPreKinkUsd(ptSusKpi, pSusForKpi?.impliedApyPct, MIN_NET_CARRY_PCT) : 0;
       const spreadEl = document.getElementById("kpi-spread");
       const spreadLbl = document.getElementById("kpi-spread-label");
       const carryTag = summary.organicCarrySpreadBps !== null ? `+${summary.organicCarrySpreadBps}bp` : "—";
@@ -744,14 +770,14 @@
         spreadEl.textContent = carryTag;
         spreadEl.style.color = "var(--green)";
         document.getElementById("kpi-spread-sub").textContent =
-          `${fmtUsd(ptSusPreKink)} PT-sUSDat open · ${fmtUsd(ptPosCarryPreKinkUsd)} PT >+50bp pre-kink`;
+          `${fmtUsd(ptSusPreKink)} PT-sUSDat open · ${fmtUsd(ptPosCarryPreKinkUsd)} PT >+50bp post-IRM`;
       } else {
-        spreadLbl.textContent = "PT Usable-Carry Pre-Kink";
+        spreadLbl.textContent = "PT Usable-Carry Headroom";
         spreadEl.textContent = fmtUsd(ptPosCarryPreKinkUsd);
         spreadEl.style.color = ptPosCarryPreKinkUsd >= 100000 ? "var(--amber)" : "var(--red)";
         const usableParts = ptUsableCarryMarkets
           .filter((x) => x.preKink >= 1000)
-          .map((x) => `${x.short} ${fmtUsd(x.preKink)} (+${x.spreadBps}bp)`);
+          .map((x) => `${x.short} ${fmtUsd(x.preKink)} (${x.irmCapTag ? x.irmCapTag + " IRM" : `+${x.spreadBps}bp`})`);
         const subParts = [
           ...usableParts,
           ...(ptSusPreKink < 1000
@@ -930,14 +956,18 @@
       const corrLt110 = corrLt105 + susCreditForStress.reduce((a, m) => a + (m.hfBuckets?.b105to110Usd ?? 0), 0);
       const corrLt120 = corrLt110 + susCreditForStress.reduce((a, m) => a + (m.hfBuckets?.b110to120Usd ?? 0), 0);
       const sharedSusUsdc = pools.curveSusdatUsdc.usdcBalance || 0;
+      const maxSusClearUsd = Math.max(0, ...susCreditForStress.map((m) => m.maxSingleTxClearUsd || 0));
+      const stressThresholdUsd = maxSusClearUsd > 0 ? maxSusClearUsd : sharedSusUsdc;
       const isOracleFrozen = !oracle.healthy || !usdcMkt?.oracleLive;
       const stressDivider = isOracleFrozen ? "rgba(244,63,94,0.28)" : "rgba(99,102,241,0.2)";
+      const stressColor = (amt) =>
+        amt > stressThresholdUsd ? "var(--red)" : amt > 0 ? "var(--amber)" : "var(--green)";
       const stressLine =
         `<div style="margin-top:6px;padding-top:6px;border-top:1px solid ${stressDivider};font-size:11.5px;color:var(--muted);">` +
-        `<strong style="color:var(--text);">Correlated STRC Gap Stress (All 3 sUSDat/PT-sUSDat Markets vs ${fmtUsd(sharedSusUsdc)} Shared Curve USDC):</strong> ` +
-        `-4.8% gap (&lt;1.05 HF): <strong style="color:${corrLt105 > sharedSusUsdc ? "var(--red)" : "var(--amber)"};">${fmtUsd(corrLt105)}</strong> · ` +
-        `-9.1% gap (&lt;1.10 HF): <strong style="color:${corrLt110 > sharedSusUsdc ? "var(--red)" : "var(--amber)"};">${fmtUsd(corrLt110)}</strong> · ` +
-        `-16.7% gap (&lt;1.20 HF): <strong style="color:${corrLt120 > sharedSusUsdc ? "var(--red)" : "var(--amber)"};">${fmtUsd(corrLt120)}</strong></div>`;
+        `<strong style="color:var(--text);">Correlated STRC Gap Stress (All 3 sUSDat/PT-sUSDat Markets vs ${fmtUsd(stressThresholdUsd)} Max 1-Tx Clear / ${fmtUsd(sharedSusUsdc)} Curve USDC):</strong> ` +
+        `-4.8% gap (&lt;1.05 HF): <strong style="color:${stressColor(corrLt105)};">${fmtUsd(corrLt105)}</strong> · ` +
+        `-9.1% gap (&lt;1.10 HF): <strong style="color:${stressColor(corrLt110)};">${fmtUsd(corrLt110)}</strong> · ` +
+        `-16.7% gap (&lt;1.20 HF): <strong style="color:${stressColor(corrLt120)};">${fmtUsd(corrLt120)}</strong></div>`;
 
       if (isOracleFrozen) {
         calloutEl.style.borderColor = "rgba(244, 63, 94, 0.5)";
@@ -1013,11 +1043,12 @@
       }
 
       // Oracle Panel
-      const ob = document.getElementById("oracle-badge");
-      ob.textContent = oracle.statusText;
-      ob.className = oracle.healthy ? "badge green" : "badge red";
-
       const pct = Math.min(100, ((oracle.deviationBps || 0) / oracle.deviationLimitBps) * 100);
+      const isNearTrip = oracle.healthy && pct >= 70;
+      const ob = document.getElementById("oracle-badge");
+      ob.textContent = !oracle.healthy ? oracle.statusText : isNearTrip ? "NEAR TRIPWIRE" : oracle.statusText;
+      ob.className = !oracle.healthy ? "badge red" : isNearTrip ? "badge amber" : "badge green";
+
       const fill = document.getElementById("oracle-gauge-fill");
       fill.style.width = `${pct}%`;
       fill.style.background = pct >= 100 ? "var(--red)" : pct >= 70 ? "var(--amber)" : "var(--green)";
@@ -1029,11 +1060,13 @@
           ? `Headroom before FeedDeviation() freeze: +${oracle.headroomBps} bps`
           : `EXCEEDED by ${Math.abs(oracle.headroomBps).toFixed(2)} bps: Morpho oracle frozen`;
 
-      const staleWarnSec = Math.max(43200, Math.round((oracle.maxApiStalenessSec || 86400) * 0.5));
-      const isPrimStale = oracle.primaryAgeSec > staleWarnSec;
-      const primAgeColor = isPrimStale ? "var(--amber)" : "var(--muted)";
+      const staleWarnSec = Math.min(43200, Math.round((oracle.maxApiStalenessSec || 86400) * 0.5));
+      const isPrimStale = oracle.primaryAgeSec >= staleWarnSec;
+      const isPrimLagging = !isPrimStale && pct >= 70 && oracle.primaryAgeSec >= 21600;
+      const primAgeColor = isPrimStale || isPrimLagging ? "var(--amber)" : "var(--muted)";
+      const primAgeTag = isPrimStale ? " stale" : isPrimLagging ? " lagging" : "";
       document.getElementById("kv-primary").innerHTML =
-        `<a href="https://etherscan.io/address/${oracle.primaryFeed}" target="_blank" rel="noopener noreferrer" style="color:var(--text);">$${oracle.primaryPriceUsd.toFixed(4)}</a> <span style="color:${primAgeColor};font-size:12px;">(${fmtAge(oracle.primaryAgeSec)}${isPrimStale ? " stale" : ""})</span>`;
+        `<a href="https://etherscan.io/address/${oracle.primaryFeed}" target="_blank" rel="noopener noreferrer" style="color:var(--text);">$${oracle.primaryPriceUsd.toFixed(4)}</a> <span style="color:${primAgeColor};font-size:12px;">(${fmtAge(oracle.primaryAgeSec)}${primAgeTag})</span>`;
       document.getElementById("kv-reference").innerHTML =
         `<a href="https://etherscan.io/address/${oracle.referenceFeed}" target="_blank" rel="noopener noreferrer" style="color:var(--text);">$${oracle.referencePriceUsd.toFixed(4)}</a> <span style="color:var(--muted);font-size:12px;">(${fmtAge(oracle.referenceAgeSec)})</span>`;
       document.getElementById("kv-staleness").textContent =
@@ -1253,7 +1286,6 @@
           : 0.945;
       const oracleAdjustedCeilingBps = Math.round((1 - haircutRatio / 1.02617) * 10000);
       const navSlip86Bps = 420.0; // Exact 1 - 1/LIF(0.86) = 1 - 1/1.04384
-      const navSlip915Bps = 255.0; // Exact 1 - 1/LIF(0.915) = 1 - 1/1.02617
       // Align PASS badges with Section 1's +25 bps net liquidator profit hurdle (breakeven ceiling minus 25 bps)
       const pass86Bps = navSlip86Bps - 25;
       const passUsdcBps = oracleAdjustedCeilingBps - 25;
@@ -1323,13 +1355,10 @@
         ? `
           <line x1="${padL}" y1="${sy(passUsdcBps)}" x2="${W - padR}" y2="${sy(passUsdcBps)}" stroke="#06b6d4" stroke-dasharray="5,4" stroke-width="1.5" />
           <line x1="${padL}" y1="${sy(pass86Bps)}" x2="${W - padR}" y2="${sy(pass86Bps)}" stroke="#10b981" stroke-dasharray="5,4" stroke-width="1.5" />
-          <line x1="${padL}" y1="${sy(navSlip915Bps - 25)}" x2="${W - padR}" y2="${sy(navSlip915Bps - 25)}" stroke="#f59e0b" stroke-dasharray="5,4" stroke-width="1.5" />
           <line x1="${padL + 10}" y1="${padT + 8}" x2="${padL + 26}" y2="${padT + 8}" stroke="#06b6d4" stroke-dasharray="4,3" stroke-width="1.5" />
           <text x="${padL + 32}" y="${padT + 11}" text-anchor="start" fill="#06b6d4" font-size="10" font-family="monospace">sUSDat/USDC 91.5% LLTV (${passUsdcBps}bp net ceiling w/ -5.5% Oracle &amp; +25bp hurdle)</text>
           <line x1="${padL + 10}" y1="${padT + 22}" x2="${padL + 26}" y2="${padT + 22}" stroke="#10b981" stroke-dasharray="4,3" stroke-width="1.5" />
           <text x="${padL + 32}" y="${padT + 25}" text-anchor="start" fill="#10b981" font-size="10" font-family="monospace">sUSDat/USDT 86% LLTV (${pass86Bps}bp net ceiling · 420bp LIF - 25bp hurdle)</text>
-          <line x1="${padL + 10}" y1="${padT + 36}" x2="${padL + 26}" y2="${padT + 36}" stroke="#f59e0b" stroke-dasharray="4,3" stroke-width="1.5" />
-          <text x="${padL + 32}" y="${padT + 39}" text-anchor="start" fill="#f59e0b" font-size="10" font-family="monospace">91.5% LLTV Base (${navSlip915Bps - 25}bp net · 255bp LIF - 25bp hurdle)</text>
         `
         : (() => {
             const hiddenCliff = CHART_ZOOM_EXEC ? allQuotes.find((q) => q.notionalUsd > 350000 && q.exceedsUsdcReserves) : null;

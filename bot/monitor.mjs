@@ -21,12 +21,16 @@ const MAX_VERIFY_PER_MARKET = Number(process.env.MAX_VERIFY_PER_MARKET || "35");
 const MORPHO_GQL = "https://api.morpho.org/graphql";
 const ADAPTIVE_CURVE_IRM = "0x870aC11D48B15DB9a138Cf899d20F13F79Ba00BC";
 
+// Filter sub-$50 dust inside Morpho GraphQL (`5e13` shares on 6-dec loan tokens w/ 1e6 virtual share offset)
+// so 35 dust wallets can never push real whales out of `first: MAX_VERIFY_PER_MARKET`.
+const MIN_BORROW_SHARES_GQL = "50000000000000";
+
 async function fetchCandidateBorrowers(marketIds) {
   const query = `
-    query ($key: String!, $first: Int!) {
+    query ($key: String!, $first: Int!, $minShares: BigInt!) {
       marketPositions(
         first: $first
-        where: { chainId_in: [1], marketUniqueKey_in: [$key], borrowShares_gte: 1 }
+        where: { chainId_in: [1], marketUniqueKey_in: [$key], borrowShares_gte: $minShares }
         orderBy: HealthFactor
         orderDirection: Asc
       ) {
@@ -45,7 +49,10 @@ async function fetchCandidateBorrowers(marketIds) {
         const res = await fetch(MORPHO_GQL, {
           method: "POST",
           headers: { "content-type": "application/json" },
-          body: JSON.stringify({ query, variables: { key: marketId, first: MAX_VERIFY_PER_MARKET } }),
+          body: JSON.stringify({
+            query,
+            variables: { key: marketId, first: MAX_VERIFY_PER_MARKET, minShares: MIN_BORROW_SHARES_GQL },
+          }),
           signal: AbortSignal.timeout(10000),
         });
         if (!res.ok) return;

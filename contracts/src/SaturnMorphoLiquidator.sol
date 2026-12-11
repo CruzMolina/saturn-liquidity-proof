@@ -22,6 +22,20 @@ interface IMorpho {
 
     function idToMarketParams(bytes32 id) external view returns (MarketParams memory);
 
+    function accrueInterest(MarketParams memory marketParams) external;
+
+    function market(bytes32 id)
+        external
+        view
+        returns (
+            uint128 totalSupplyAssets,
+            uint128 totalSupplyShares,
+            uint128 totalBorrowAssets,
+            uint128 totalBorrowShares,
+            uint128 lastUpdate,
+            uint128 fee
+        );
+
     function liquidate(
         MarketParams memory marketParams,
         address borrower,
@@ -34,6 +48,10 @@ interface IMorpho {
         external
         view
         returns (uint256 supplyShares, uint128 borrowShares, uint128 collateral);
+}
+
+interface IMorphoOracle {
+    function price() external view returns (uint256);
 }
 
 interface IPendleMarketFactory {
@@ -348,51 +366,10 @@ contract SaturnMorphoLiquidator {
             pendleYt = yt;
         }
 
-        // On-chain chunk clamping + proportional floor scaling: prevents reverts when a partial
-        // front-run trims borrower balance while preserving proportional slippage & profit guards.
-        // Note: `coinbasePaymentWei` / `maxUsdcForCoinbase` are intentionally NOT scaled — if a
-        // searcher sets a fixed ETH builder tip alongside tight `minLoanOut` / `minProfit` and gets
-        // partially clamped, the tx conservatively reverts rather than overpaying the builder.
-        (, uint128 liveBorrowShares, uint128 liveCollateral) =
-            IMorpho(MORPHO).position(params.marketId, params.borrower);
-        if (liveBorrowShares == 0 || liveCollateral == 0) revert NothingToLiquidate();
-
-        uint256 clampedSeized =
-            params.seizedAssets > liveCollateral ? liveCollateral : params.seizedAssets;
-        uint256 clampedRepaid =
-            params.repaidShares > liveBorrowShares ? liveBorrowShares : params.repaidShares;
-
-        uint256 scaleNum = params.seizedAssets != 0 ? clampedSeized : clampedRepaid;
-        uint256 scaleDen = params.seizedAssets != 0 ? params.seizedAssets : params.repaidShares;
-
-        uint256 effMinUnderlyingOut =
-            scaleNum < scaleDen ? (params.minUnderlyingOut * scaleNum) / scaleDen : params.minUnderlyingOut;
-        uint256 effMinUsdcOut =
-            scaleNum < scaleDen ? (params.minUsdcOut * scaleNum) / scaleDen : params.minUsdcOut;
-        uint256 effMinLoanOut =
-            scaleNum < scaleDen ? (params.minLoanOut * scaleNum) / scaleDen : params.minLoanOut;
-        // Keep `minProfit` unscaled as an absolute gas/profit floor so a tiny front-run residual
-        // can never truncate the profit check toward 0 and execute at a net gas loss.
-        uint256 effMinProfit = params.minProfit;
-
-        uint256 startingCollateralBal = IERC20(mp.collateralToken).balanceOf(address(this));
+        (uint256 clampedSeized, uint256 clampedRepaid, uint256 scaleNum, uint256 scaleDen) = _clampOrder(params, mp);
         uint256 startingLoanBal = IERC20(mp.loanToken).balanceOf(address(this));
-        CallbackPayload memory payload = CallbackPayload({
-            collateralToken: mp.collateralToken,
-            underlyingToken: underlyingToken,
-            pendleMarket: params.pendleMarket,
-            pendleYt: pendleYt,
-            loanToken: mp.loanToken,
-            minUnderlyingOut: effMinUnderlyingOut,
-            minUsdcOut: effMinUsdcOut,
-            minLoanOut: effMinLoanOut,
-            minProfit: effMinProfit,
-            coinbasePaymentWei: params.coinbasePaymentWei,
-            maxUsdcForCoinbase: params.maxUsdcForCoinbase,
-            startingCollateralBalance: startingCollateralBal,
-            startingLoanBalance: startingLoanBal
-        });
-        bytes memory encoded = abi.encode(payload);
+        bytes memory encoded =
+            _encodeCallback(params, mp, underlyingToken, pendleYt, scaleNum, scaleDen, startingLoanBal);
         expectedCallbackHash = keccak256(encoded);
 
         (seizedCollateral, repaidAssets) = IMorpho(MORPHO).liquidate(
@@ -405,9 +382,8 @@ contract SaturnMorphoLiquidator {
 
         if (expectedCallbackHash != bytes32(0)) revert BadCallback();
 
-        uint256 endingLoanBal = IERC20(mp.loanToken).balanceOf(address(this));
-        profit = endingLoanBal - startingLoanBal;
-        if (profit < effMinProfit) revert InsufficientProfit(profit, effMinProfit);
+        profit = IERC20(mp.loanToken).balanceOf(address(this)) - startingLoanBal;
+        if (profit < params.minProfit) revert InsufficientProfit(profit, params.minProfit);
 
         if (profit != 0) {
             mp.loanToken.safeTransfer(params.recipient, profit);
@@ -425,6 +401,69 @@ contract SaturnMorphoLiquidator {
             profit
         );
         locked = 0;
+    }
+
+    function _encodeCallback(
+        LiquidationParams calldata params,
+        IMorpho.MarketParams memory mp,
+        address underlyingToken,
+        address pendleYt,
+        uint256 scaleNum,
+        uint256 scaleDen,
+        uint256 startingLoanBal
+    ) internal view returns (bytes memory) {
+        CallbackPayload memory payload = CallbackPayload({
+            collateralToken: mp.collateralToken,
+            underlyingToken: underlyingToken,
+            pendleMarket: params.pendleMarket,
+            pendleYt: pendleYt,
+            loanToken: mp.loanToken,
+            minUnderlyingOut: scaleNum < scaleDen ? (params.minUnderlyingOut * scaleNum) / scaleDen : params.minUnderlyingOut,
+            minUsdcOut: scaleNum < scaleDen ? (params.minUsdcOut * scaleNum) / scaleDen : params.minUsdcOut,
+            minLoanOut: scaleNum < scaleDen ? (params.minLoanOut * scaleNum) / scaleDen : params.minLoanOut,
+            // Keep `minProfit` unscaled as an absolute gas/profit floor so a tiny front-run residual
+            // can never truncate the profit check toward 0 and execute at a net gas loss.
+            minProfit: params.minProfit,
+            coinbasePaymentWei: params.coinbasePaymentWei,
+            maxUsdcForCoinbase: params.maxUsdcForCoinbase,
+            startingCollateralBalance: IERC20(mp.collateralToken).balanceOf(address(this)),
+            startingLoanBalance: startingLoanBal
+        });
+        return abi.encode(payload);
+    }
+
+    /// @dev On-chain chunk clamping + SML-L1 debt-aware clamping: prevents reverts when a partial
+    ///      front-run trims borrower collateral OR debt while preserving proportional slippage guards.
+    function _clampOrder(LiquidationParams calldata params, IMorpho.MarketParams memory mp)
+        internal
+        returns (uint256 clampedSeized, uint256 clampedRepaid, uint256 scaleNum, uint256 scaleDen)
+    {
+        (, uint128 liveBorrowShares, uint128 liveCollateral) =
+            IMorpho(MORPHO).position(params.marketId, params.borrower);
+        if (liveBorrowShares == 0 || liveCollateral == 0) revert NothingToLiquidate();
+
+        clampedSeized = params.seizedAssets > liveCollateral ? liveCollateral : params.seizedAssets;
+        clampedRepaid = params.repaidShares > liveBorrowShares ? liveBorrowShares : params.repaidShares;
+        scaleNum = params.seizedAssets != 0 ? clampedSeized : clampedRepaid;
+        scaleDen = params.seizedAssets != 0 ? params.seizedAssets : params.repaidShares;
+
+        if (clampedSeized != 0) {
+            IMorpho(MORPHO).accrueInterest(mp);
+            (,, uint128 totBorrowAssets, uint128 totBorrowShares,,) = IMorpho(MORPHO).market(params.marketId);
+            uint256 oraclePx = IMorphoOracle(mp.oracle).price();
+            uint256 lifDenom = 1e18 - ((0.3e18 * (1e18 - mp.lltv)) / 1e18);
+            uint256 lif = 1e36 / lifDenom;
+            if (lif > 1.15e18) lif = 1.15e18;
+            uint256 shareDenom = uint256(totBorrowShares) + 1e6;
+            uint256 maxDebtAssets =
+                (uint256(liveBorrowShares) * (uint256(totBorrowAssets) + 1) + shareDenom - 1) / shareDenom;
+            uint256 maxSeizable = oraclePx != 0 ? (maxDebtAssets * lif * 1e18 + oraclePx - 1) / oraclePx : clampedSeized;
+            if (clampedSeized >= maxSeizable && maxSeizable < liveCollateral) {
+                clampedSeized = 0;
+                clampedRepaid = liveBorrowShares;
+                scaleNum = maxSeizable;
+            }
+        }
     }
 
     /// @notice Morpho Blue liquidation callback. Converts seized sUSDat / PT-sUSDat / PT-USDat into loanToken.

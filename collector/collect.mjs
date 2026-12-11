@@ -18,7 +18,7 @@ import {
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const OUT_PATH = path.resolve(__dirname, "../public/snapshot.json");
 const HISTORY_PATH = path.resolve(__dirname, "../public/history.jsonl");
-const MAX_HISTORY_ENTRIES = 360; // ~90 days at 6h cadence
+const MAX_HISTORY_ENTRIES = 720; // ~90 days at 3h cadence
 
 export const ADDRESSES = {
   MORPHO: "0xBBBBBbbBBb9cC5e90e3b3Af64bdAF62C37EEFFCb",
@@ -499,8 +499,9 @@ async function quoteCurveSusdatAtNav(rpc, usdNotional, nav, blockTag) {
     };
   }
   const slippageBps = ((usdNotional - q.usdcOut) / usdNotional) * 10000;
-  const maxSlip86Bps = (1 - 1 / morphoLif(0.86)) * 10000;
-  const maxSlip915Bps = (1 - 1 / morphoLif(0.915)) * 10000;
+  // Align snapshot PASS flags with Section 1 & UI's +25 bps net liquidator profit hurdle
+  const maxSlip86Bps = (1 - 1 / morphoLif(0.86)) * 10000 - 25;
+  const maxSlip915Bps = (1 - 1 / morphoLif(0.915)) * 10000 - 25;
   return {
     notionalUsd: usdNotional,
     sharesIn: Number((usdNotional / nav).toFixed(2)),
@@ -853,6 +854,7 @@ async function collectMorpho(rpc, sharePriceUsd, blockTag, blockTimestamp) {
       ]);
       const supplyRaw = decodeUint(mktHex, 0);
       const borrowRaw = decodeUint(mktHex, 2);
+      const lastUpdate = Number(decodeUint(mktHex, 4));
       const supplyUsd = toFloat(supplyRaw, cfg.loanDecimals);
       const borrowUsd = toFloat(borrowRaw, cfg.loanDecimals);
       const idleUsd = Math.max(0, supplyUsd - borrowUsd);
@@ -868,6 +870,7 @@ async function collectMorpho(rpc, sharePriceUsd, blockTag, blockTimestamp) {
         borrowUsd,
         idleUsd,
         utilPct,
+        lastUpdate,
         oracleLive: oracleRes.ok,
         oracleError: oracleRes.ok ? null : oracleRes.error,
         oraclePriceRaw,
@@ -877,6 +880,7 @@ async function collectMorpho(rpc, sharePriceUsd, blockTag, blockTimestamp) {
   );
 
   // 2. Morpho REST API (/v0/blue/markets/1:<id>/state) for exact AdaptiveCurveIRM rateAtTarget + APYs
+  //    Also accrue Morpho interest locally over (blockTimestamp - lastUpdate) so supply/borrow/idle/util reflect live state.
   let restRates = {};
   let apiSource = "onchain";
   await Promise.all(
@@ -886,12 +890,27 @@ async function collectMorpho(rpc, sharePriceUsd, blockTag, blockTimestamp) {
         const d = r?.data;
         if (!d?.rate_at_target_per_second_wad) return;
         const rateAtTarget = Number(d.rate_at_target_per_second_wad) / 1e18;
-        const u = onchainStates[idx].utilPct / 100;
+        const st = onchainStates[idx];
+        const uRaw = st.utilPct / 100;
         const fee = Number(d.fee_wad || "0") / 1e18;
-        const err = u > 0.9 ? (u - 0.9) / 0.1 : (u - 0.9) / 0.9;
-        const coeff = u > 0.9 ? 3 : 0.75;
+        const err = uRaw > 0.9 ? (uRaw - 0.9) / 0.1 : (uRaw - 0.9) / 0.9;
+        const coeff = uRaw > 0.9 ? 3 : 0.75;
         const borrowRatePerSec = rateAtTarget * (1 + coeff * err);
-        const borrowApyPct = (Math.exp(borrowRatePerSec * 31536000) - 1) * 100;
+        const elapsed = blockTimestamp > st.lastUpdate ? blockTimestamp - st.lastUpdate : 0;
+        if (elapsed > 0 && st.borrowUsd > 0 && Number.isFinite(borrowRatePerSec) && borrowRatePerSec > 0) {
+          const interestUsd = st.borrowUsd * (Math.exp(borrowRatePerSec * elapsed) - 1);
+          if (Number.isFinite(interestUsd) && interestUsd > 0) {
+            st.borrowUsd += interestUsd;
+            st.supplyUsd += interestUsd;
+            st.idleUsd = Math.max(0, st.supplyUsd - st.borrowUsd);
+            st.utilPct = st.supplyUsd > 0 ? (st.borrowUsd / st.supplyUsd) * 100 : 0;
+          }
+        }
+        const u = st.utilPct / 100;
+        const errPost = u > 0.9 ? (u - 0.9) / 0.1 : (u - 0.9) / 0.9;
+        const coeffPost = u > 0.9 ? 3 : 0.75;
+        const postRatePerSec = rateAtTarget * (1 + coeffPost * errPost);
+        const borrowApyPct = (Math.exp(postRatePerSec * 31536000) - 1) * 100;
         const supplyApyPct = borrowApyPct * u * (1 - fee);
         restRates[cfg.id.toLowerCase()] = {
           rateAtTargetPerSec: rateAtTarget,

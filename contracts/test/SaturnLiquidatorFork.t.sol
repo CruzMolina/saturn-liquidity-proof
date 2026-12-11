@@ -564,6 +564,35 @@ contract SaturnLiquidatorForkTest {
         );
     }
 
+    // ---- 16. SML-L1: seizedAssets-mode chunk clamping when remaining liveBorrowShares is tighter than liveCollateral ----
+    function testSeizedAssetsClampsToRemainingDebtAfterPartialFrontRun() external {
+        // At HF ~0.99 on 91.5% LLTV, liveCollateral (~1.104x debt) strictly exceeds maxSeizable (~1.026x debt).
+        // Previously, requesting seizedAssets = totalCollateral (or 2x) clamped to liveCollateral and underflowed
+        // inside Morpho! SML-L1 switches cleanly to repaidShares = liveBorrowShares and scales slippage floors.
+        (, uint128 totalCollateral) = _createLiquidatablePosition(MARKET_SUSDAT_USDC, 40_000e6);
+
+        uint256 requestedSeized = uint256(totalCollateral) * 2;
+        (uint256 seized, uint256 repaid, uint256 profit) = liquidator.liquidate(
+            SaturnMorphoLiquidator.LiquidationParams({
+                marketId: MARKET_SUSDAT_USDC,
+                borrower: BORROWER,
+                pendleMarket: address(0),
+                seizedAssets: requestedSeized,
+                repaidShares: 0,
+                minUnderlyingOut: 0,
+                minUsdcOut: 80_000e6, // Full 2x threshold -> scales down cleanly by maxSeizable / requestedSeized
+                minLoanOut: 80_000e6,
+                minProfit: 100e6,
+                coinbasePaymentWei: 0,
+                maxUsdcForCoinbase: 0,
+                maxBlock: block.number,
+                recipient: SEARCHER
+            })
+        );
+        (, uint128 remShares,) = IMorphoFull(MORPHO).position(MARKET_SUSDAT_USDC, BORROWER);
+        require(remShares == 0 && seized > 0 && repaid >= 39_900e6 && profit > 100e6, "SML-L1 debt clamping failed");
+    }
+
     function testDirectEthTransferReverts() external {
         (bool ok, bytes memory ret) = address(liquidator).call{value: 1 wei}("");
         require(

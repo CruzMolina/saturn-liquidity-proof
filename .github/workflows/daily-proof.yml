@@ -2,8 +2,13 @@ name: Scheduled Saturn Liquidity & Liquidation Proof
 
 on:
   schedule:
-    - cron: "23 */6 * * *"
+    # Run every 3h at off-minute :17 so GitHub free-tier cron jitter/drops never leave >6h snapshot gaps
+    - cron: "17 */3 * * *"
   workflow_dispatch:
+
+concurrency:
+  group: saturn-daily-proof
+  cancel-in-progress: false
 
 permissions:
   contents: write
@@ -35,6 +40,7 @@ jobs:
           if ! git diff --quiet public/snapshot.json public/history.jsonl 2>/dev/null || [ -n "$(git status --porcelain public/snapshot.json public/history.jsonl)" ]; then
             git add public/snapshot.json public/history.jsonl
             git commit -m "chore: refresh live Saturn liquidity snapshot"
+            git pull --rebase -X theirs origin main || true
             git push
           fi
 
