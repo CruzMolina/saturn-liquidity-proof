@@ -1212,8 +1212,13 @@
             m.pendleEntryQuotes && m.pendleEntryQuotes.length > 0
               ? interpolateSlippageBps(m.pendleEntryQuotes, col)
               : 15;
-          const usdatSlip = interpolateSlippageBps(pools.curveUsdatUsdc.quotes, col);
-          const rtBps = entryBps + usdatSlip * 2 + (m.loanSymbol === "USDT" ? 1 : 0);
+          const usdatBuySlip =
+            pools.curveUsdatUsdc.buyQuotes && pools.curveUsdatUsdc.buyQuotes.length > 0
+              ? interpolateSlippageBps(pools.curveUsdatUsdc.buyQuotes, col)
+              : 0;
+          const usdatSellSlip = interpolateSlippageBps(pools.curveUsdatUsdc.quotes, col);
+          const usdtHop = m.loanSymbol === "USDT" ? (pools.curveSusdatUsdc?.usdt3PoolHopBps ?? 1) : 0;
+          const rtBps = Math.max(0, entryBps + usdatBuySlip + usdatSellSlip + usdtHop);
           const be = ((col * rtBps) / 10000 / ((15000 * netApy) / 100)) * 365;
           return be <= m.daysToExpiry;
         };
@@ -1482,10 +1487,10 @@
       let yieldHint = `Editable assumption (defaults to live PT-sUSDat implied APY; variable STRC yield not guaranteed${spotDiscNote})`;
       if (m.collateralKind === "PT-sUSDat" && pSus) {
         defYield = pSus.impliedApyPct;
-        yieldHint = `Live Pendle PT-sUSDat implied APY (fixed in sUSDat shares to ${m.ptExpiry?.slice(0, 10) || "expiry"}; STRC MTM risk applies; non-KYB USDC→sUSDat entry adds Curve leg)`;
+        yieldHint = `Live Pendle PT-sUSDat implied APY (fixed in sUSDat shares to ${m.ptExpiry?.slice(0, 10) || "expiry"}; STRC MTM risk applies; Start USDC includes live USDC→sUSDat leg, toggle above if already holding sUSDat)`;
       } else if (m.collateralKind === "PT-USDat" && pUsd) {
         defYield = pUsd.impliedApyPct;
-        yieldHint = `Live Pendle PT-USDat implied APY (1:1 USDat at ${m.ptExpiry?.slice(0, 10) || "expiry"}; live PendleRouterStatic AMM entry/exit; assumes USDat in hand, non-KYB USDC→USDat adds Curve leg)`;
+        yieldHint = `Live Pendle PT-USDat implied APY (1:1 USDat at ${m.ptExpiry?.slice(0, 10) || "expiry"}; live PendleRouterStatic AMM + Curve buy/sell quotes; Start USDC includes live USDC→USDat leg, toggle above if holding USDat)`;
       }
       updateSimEntryBtn();
 
@@ -1533,8 +1538,14 @@
                 m.pendleEntryQuotes && m.pendleEntryQuotes.length > 0
                   ? interpolateSlippageBps(m.pendleEntryQuotes, col)
                   : 15;
-              const slip = interpolateSlippageBps(SNAP.pools.curveUsdatUsdc.quotes, col);
-              const be = ((col * (entryBps + slip)) / 10000 / ((cand * netApyEst) / 100)) * 365;
+              const buySlip =
+                SIM_PT_START_USDC && SNAP.pools.curveUsdatUsdc.buyQuotes && SNAP.pools.curveUsdatUsdc.buyQuotes.length > 0
+                  ? interpolateSlippageBps(SNAP.pools.curveUsdatUsdc.buyQuotes, col)
+                  : 0;
+              const sellSlip = interpolateSlippageBps(SNAP.pools.curveUsdatUsdc.quotes, col);
+              const hopBps = m.loanSymbol === "USDT" ? (SNAP.pools.curveSusdatUsdc?.usdt3PoolHopBps ?? 1) : 0;
+              const rtBps = Math.max(0, entryBps + buySlip + sellSlip + hopBps);
+              const be = ((col * rtBps) / 10000 / ((cand * netApyEst) / 100)) * 365;
               clampedDefault = cand;
               if (be <= m.daysToExpiry) break;
             }
@@ -1629,7 +1640,7 @@
           : null;
       const exceedsQuotedPendleEntry = maxQuotedPendleEntryUsd !== null && totalCollat > maxQuotedPendleEntryUsd;
       const curveInstantSlipBps = interpolateSlippageBps(targetCurvePool.quotes, totalCollat);
-      const usdtHopBps = m.loanSymbol === "USDT" ? 1 : 0;
+      const usdtHopBps = m.loanSymbol === "USDT" ? (SNAP.pools.curveSusdatUsdc?.usdt3PoolHopBps ?? 1) : 0;
       const exitSlipBps = (isQueueExit
         ? (isSusUnderlying ? (SNAP.vault.redemptionFeeBps ?? 10) + usdatToUsdcExitBps : usdatToUsdcExitBps)
         : pendleExitBps + curveInstantSlipBps) + usdtHopBps;
@@ -1639,6 +1650,11 @@
         buyQuotes && buyQuotes.length > 0
           ? interpolateSlippageBps(buyQuotes, totalCollat)
           : Math.max(-spotDiscBps, -spotDiscBps + Math.max(0, curveInstantSlipBps - spotDiscBps));
+      const usdatBuyQuotes = SNAP.pools.curveUsdatUsdc?.buyQuotes;
+      const usdatBuySlipBps =
+        usdatBuyQuotes && usdatBuyQuotes.length > 0
+          ? interpolateSlippageBps(usdatBuyQuotes, totalCollat)
+          : 0;
       const ptSwapEntryBps =
         m.collateralKind.startsWith("PT")
           ? (m.pendleEntryQuotes && m.pendleEntryQuotes.length > 0
@@ -1649,7 +1665,7 @@
         m.collateralKind.startsWith("PT") && SIM_PT_START_USDC
           ? m.collateralKind === "PT-sUSDat"
             ? Math.min(SNAP.vault.depositFeeBps ?? 0, curveBuySlipBps)
-            : usdatCurveSlipBps
+            : usdatBuySlipBps
           : 0;
       const entryFrictionBps =
         m.collateralKind === "sUSDat"
@@ -1773,7 +1789,7 @@
         : pendleExitBps > 0
           ? `${Math.round(pendleExitBps)}bp Pendle exit + ${Math.round(curveInstantSlipBps)}bp Curve`
           : `${Math.round(curveInstantSlipBps)}bp live Curve`;
-      const exitLegTag = `${exitLegBase}${usdtHopBps ? " + 1bp 3pool" : ""}`;
+      const exitLegTag = `${exitLegBase}${usdtHopBps > 0.4 ? ` + ${Math.round(usdtHopBps)}bp 3pool` : ""}`;
       document.getElementById("sim-fee-note").textContent = exceedsCurveUsdc
         ? `Exceeds ${fmtUsd(exitCurvePool.usdcBalance)} Curve USDC depth`
         : exceedsQuotedPendleEntry

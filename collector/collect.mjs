@@ -854,27 +854,48 @@ async function collectPools(rpc, sharePriceUsd, blockTag) {
   }));
 
   const usdatSizes = [10_000, 25_000, 50_000, 100_000, 200_000, 300_000, 350_000, 500_000];
-  const usdatCurveQuotes = await Promise.all(
-    usdatSizes.map(async (sz) => {
-      const dx = BigInt(sz) * 10n ** 6n;
-      const res = await rpc.tryEthCall(
-        ADDRESSES.CURVE_USDAT_USDC,
-        SELECTORS.getDyInt + padInt(1) + padInt(0) + padUint(dx),
-        blockTag
-      );
-      if (!res.ok) {
-        return { notionalUsd: sz, usdcOut: 0, slippageBps: 10000, exceedsUsdcReserves: true, error: res.error };
-      }
-      const usdcOut = toFloat(decodeUint(res.result), 6);
-      const slippageBps = ((sz - usdcOut) / sz) * 10000;
-      return {
-        notionalUsd: sz,
-        usdcOut: Number(usdcOut.toFixed(2)),
-        slippageBps: Number(slippageBps.toFixed(2)),
-        exceedsUsdcReserves: sz > usdatCurveUsdc,
-      };
-    })
-  );
+  const [usdatCurveQuotes, usdatBuyQuotes] = await Promise.all([
+    Promise.all(
+      usdatSizes.map(async (sz) => {
+        const dx = BigInt(sz) * 10n ** 6n;
+        const res = await rpc.tryEthCall(
+          ADDRESSES.CURVE_USDAT_USDC,
+          SELECTORS.getDyInt + padInt(1) + padInt(0) + padUint(dx),
+          blockTag
+        );
+        if (!res.ok) {
+          return { notionalUsd: sz, usdcOut: 0, slippageBps: 10000, exceedsUsdcReserves: true, error: res.error };
+        }
+        const usdcOut = toFloat(decodeUint(res.result), 6);
+        const slippageBps = ((sz - usdcOut) / sz) * 10000;
+        return {
+          notionalUsd: sz,
+          usdcOut: Number(usdcOut.toFixed(2)),
+          slippageBps: Number(slippageBps.toFixed(2)),
+          exceedsUsdcReserves: sz > usdatCurveUsdc,
+        };
+      })
+    ),
+    Promise.all(
+      usdatSizes.map(async (sz) => {
+        const dx = BigInt(sz) * 10n ** 6n;
+        const res = await rpc.tryEthCall(
+          ADDRESSES.CURVE_USDAT_USDC,
+          SELECTORS.getDyInt + padInt(0) + padInt(1) + padUint(dx),
+          blockTag
+        );
+        if (!res.ok) return null;
+        const usdatOut = toFloat(decodeUint(res.result), 6);
+        // Negative slippageBps = bonus USDat received per $1 USDC when pool is USDat-heavy
+        const slippageBps = ((sz - usdatOut) / sz) * 10000;
+        return {
+          notionalUsd: sz,
+          usdatOut: Number(usdatOut.toFixed(2)),
+          slippageBps: Number(slippageBps.toFixed(2)),
+        };
+      })
+    ),
+  ]);
 
   return {
     curveSusdatUsdc: {
@@ -901,6 +922,7 @@ async function collectPools(rpc, sharePriceUsd, blockTag) {
           ? Number(((usdatCurveUsdc / (usdatCurveUsdc + usdatCurveUsdat)) * 100).toFixed(1))
           : 0,
       quotes: usdatCurveQuotes,
+      buyQuotes: usdatBuyQuotes.filter(Boolean),
     },
     fluidDex49,
   };
