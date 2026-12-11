@@ -232,7 +232,7 @@ contract SaturnBackstopVault {
     /// @notice Instant-exit discount range for pending `Requested` sWR NFTs (75 bps -> 250 bps).
     uint256 private constant BASE_QUEUE_DISCOUNT_BPS = 75;
     uint256 private constant MAX_QUEUE_DISCOUNT_BPS = 250;
-    /// @notice Flat discount for already-`Processed` sWR NFTs (40 bps > 15 bps max Curve unwind discount).
+    /// @notice Flat discount for already-`Processed` sWR NFTs (40 bps > 10 bps max Curve unwind discount).
     uint256 public constant PROCESSED_NFT_DISCOUNT_BPS = 40;
     /// @notice Hard utilization ceiling for instant-exit NFT purchases (50% Processed; 25% unprocessed Requested).
     uint256 private constant MAX_INSTANT_EXIT_UTIL_BPS = 5_000;
@@ -241,16 +241,16 @@ contract SaturnBackstopVault {
     uint256 private constant MIN_INSTANT_EXIT_CLAIM_USDAT = 5_000e6;
     /// @notice Max slots usable by instant-exit NFTs (leaves 48/64 slots reserved strictly for Morpho liquidations).
     uint256 private constant MAX_INSTANT_EXIT_NFTS = 16;
-    /// @notice Max slippage allowed when permissionlessly unwinding USDat -> USDC on Curve (15 bps).
-    uint256 public constant MAX_CURVE_UNWIND_DISCOUNT_BPS = 15;
+    /// @notice Max slippage allowed when permissionlessly unwinding USDat -> USDC on Curve (10 bps).
+    uint256 public constant MAX_CURVE_UNWIND_DISCOUNT_BPS = 10;
     /// @notice Fixed arb spread when a whitelisted MM / PYUSDx solver fills vault USDat for USDC (5 bps).
     uint256 private constant PAR_FILL_FEE_BPS = 5;
     /// @notice Priority window giving 5 bps PYUSDx solvers first look at arrived USDat before Curve unwind opens.
     uint256 private constant SOLVER_PRIORITY_WINDOW = 2 hours;
     /// @notice Hard peg cap above 1:1 par when sourcing USDT/AUSD from USDC during liquidations (10 bps).
     uint256 private constant MAX_STABLE_SWAP_PREMIUM_BPS = 10;
-    /// @notice Max AMM slippage net of live redemptionFeeBps() below Pendle 900s TWAP for pre-maturity PT-sUSDat unwinds (35 bps).
-    uint256 private constant MAX_PT_SUSDAT_AMM_SLIPPAGE_BPS = 35;
+    /// @notice Max AMM slippage net of live redemptionFeeBps() below Pendle 900s TWAP for pre-maturity PT-sUSDat unwinds (12 bps).
+    uint256 private constant MAX_PT_SUSDAT_AMM_SLIPPAGE_BPS = 12;
     /// @notice Minimum non-zero PT remainder after partial settleHeldPt (blocks 1-wei slot-stranding).
     uint256 private constant MIN_PT_REMAINDER = 15e6;
     /// @notice Minimum sUSDat shares required by StakedUSDat.requestRedeem().
@@ -289,8 +289,10 @@ contract SaturnBackstopVault {
     uint256 private spotSusdatOldestTimestamp;
     uint256 private lastSpotQueueTimestamp;
     uint256 private lastUsdatArrivalTimestamp;
-    uint256 public activeInstantExitNfts;
-    mapping(uint256 => bool) private isInstantExitNft;
+    uint256 public instantExitUsdat;
+    uint256 public instantExitRequestedUsdat;
+    uint256 private instantExitPendingRequeueUsdat;
+    mapping(uint256 => uint256) private instantExitNftUsdat;
 
     // ============ Vault Settlement Tracking ============
 
@@ -640,23 +642,40 @@ contract SaturnBackstopVault {
         return convertToAssets(shares);
     }
 
+    function _withdrawableCash() internal view returns (uint256) {
+        uint256 aBal = _bal(AAVE_ETH_USDC);
+        uint256 poolCash = IERC20(USDC).balanceOf(AAVE_ETH_USDC);
+        return _bal(USDC) + (aBal < poolCash ? aBal : poolCash);
+    }
+
+    function _instantExitMinNav() internal view returns (uint256) {
+        uint256 reqMin = (instantExitRequestedUsdat * BPS) / MAX_REQUESTED_EXIT_UTIL_BPS;
+        uint256 totMin = ((instantExitRequestedUsdat + instantExitUsdat) * BPS) / MAX_INSTANT_EXIT_UTIL_BPS;
+        return reqMin > totMin ? reqMin : totMin;
+    }
+
     function _maxLiquidExit(address owner) internal view returns (uint256) {
         uint256 lastDep = lastDepositTimestamp[owner];
         if (lastDep != 0 && block.timestamp < lastDep + DEPOSIT_LOCK_PERIOD) return 0;
-        uint256 idle = _bal(USDC);
-        uint256 aBal = _bal(AAVE_ETH_USDC);
-        uint256 poolCash = IERC20(USDC).balanceOf(AAVE_ETH_USDC);
-        uint256 avail = idle + (aBal < poolCash ? aBal : poolCash);
-        if (
-            activeInstantExitNfts == 0
-                && (lastDep == 0 || block.timestamp >= lastDep + PROFIT_VESTING_PERIOD)
-        ) return avail;
+        uint256 avail = _withdrawableCash();
+        bool unseasoned = lastDep != 0 && block.timestamp < lastDep + PROFIT_VESTING_PERIOD;
+        uint256 ieMinNav = _instantExitMinNav();
+        if (!unseasoned && ieMinNav == 0) return avail;
         uint256 nav = grossAssets();
-        uint256 liq = liquidUsdc();
-        if (liq >= nav) return avail;
-        uint256 illiquid = nav - liq;
-        uint256 cap = liq > illiquid ? liq - illiquid : 0;
-        return avail < cap ? avail : cap;
+        uint256 cap = avail;
+        if (ieMinNav != 0) {
+            uint256 ieCap = nav > ieMinNav ? nav - ieMinNav : 0;
+            if (ieCap < cap) cap = ieCap;
+        }
+        if (unseasoned) {
+            uint256 liq = liquidUsdc();
+            if (liq < nav) {
+                uint256 illiquid = nav - liq;
+                uint256 unseasCap = liq > illiquid ? liq - illiquid : 0;
+                if (unseasCap < cap) cap = unseasCap;
+            }
+        }
+        return cap;
     }
 
     function maxWithdraw(address owner) public view returns (uint256) {
@@ -740,8 +759,15 @@ contract SaturnBackstopVault {
         emit Deposit(msg.sender, receiver, assets, shares);
     }
 
+    function _maybeReleaseSoleLpVesting(bool fullSupply) internal {
+        if (fullSupply && _withdrawableCash() >= grossAssets()) {
+            vestingProfitAmount = 0;
+        }
+    }
+
     function withdraw(uint256 assets, address receiver, address owner) external nonReentrant returns (uint256 shares) {
         if (assets == 0) revert InvalidAmount();
+        _maybeReleaseSoleLpVesting(balanceOf[owner] == totalSupply);
         uint256 tot = totalAssets();
         if (tot == 0) revert InvalidAmount();
         uint256 num = assets * (totalSupply + VIRTUAL_SHARES);
@@ -752,13 +778,7 @@ contract SaturnBackstopVault {
 
     function redeem(uint256 shares, address receiver, address owner) external nonReentrant returns (uint256 assets) {
         if (shares == 0) revert InvalidAmount();
-        uint256 lastDep = lastDepositTimestamp[owner];
-        if (
-            shares == totalSupply && liquidUsdc() >= grossAssets()
-                && (lastDep == 0 || block.timestamp >= lastDep + PROFIT_VESTING_PERIOD)
-        ) {
-            vestingProfitAmount = 0;
-        }
+        _maybeReleaseSoleLpVesting(shares == totalSupply);
         assets = convertToAssets(shares);
         if (assets == 0) revert InvalidAmount();
         _finishExit(owner, receiver, assets, shares);
@@ -777,18 +797,31 @@ contract SaturnBackstopVault {
 
     function _enforceWithdrawalReserve(address owner, uint256 assets) internal view {
         uint256 lastDep = lastDepositTimestamp[owner];
-        if (
-            activeInstantExitNfts == 0
-                && (lastDep == 0 || block.timestamp >= lastDep + PROFIT_VESTING_PERIOD)
-        ) return;
+        bool unseasoned = lastDep != 0 && block.timestamp < lastDep + PROFIT_VESTING_PERIOD;
+        uint256 ieMinNav = _instantExitMinNav();
+        if (!unseasoned && ieMinNav == 0) return;
         uint256 navBefore = grossAssets();
-        uint256 liqBefore = liquidUsdc();
         uint256 navAfter = navBefore > assets ? navBefore - assets : 0;
-        uint256 liqAfter = liqBefore > assets ? liqBefore - assets : 0;
-        if (navAfter == 0 || liqAfter >= navAfter) return;
-        uint256 utilAfter = ((navAfter - liqAfter) * BPS) / navAfter;
-        if (utilAfter > MAX_INSTANT_EXIT_UTIL_BPS) {
-            revert UtilizationLimitExceeded(utilAfter, MAX_INSTANT_EXIT_UTIL_BPS);
+        if (ieMinNav != 0 && navAfter < ieMinNav) {
+            uint256 ieReq = instantExitRequestedUsdat;
+            if (ieReq != 0 && navAfter * MAX_REQUESTED_EXIT_UTIL_BPS < ieReq * BPS) {
+                revert UtilizationLimitExceeded(
+                    navAfter == 0 ? BPS : (ieReq * BPS) / navAfter, MAX_REQUESTED_EXIT_UTIL_BPS
+                );
+            }
+            uint256 ieTot = ieReq + instantExitUsdat;
+            revert UtilizationLimitExceeded(
+                navAfter == 0 ? BPS : (ieTot * BPS) / navAfter, MAX_INSTANT_EXIT_UTIL_BPS
+            );
+        }
+        if (unseasoned) {
+            uint256 liqBefore = liquidUsdc();
+            uint256 liqAfter = liqBefore > assets ? liqBefore - assets : 0;
+            if (navAfter == 0 || liqAfter >= navAfter) return;
+            uint256 utilAfter = ((navAfter - liqAfter) * BPS) / navAfter;
+            if (utilAfter > MAX_INSTANT_EXIT_UTIL_BPS) {
+                revert UtilizationLimitExceeded(utilAfter, MAX_INSTANT_EXIT_UTIL_BPS);
+            }
         }
     }
 
@@ -1071,13 +1104,14 @@ contract SaturnBackstopVault {
         if (status == uint8(IWithdrawalQueue.RequestStatus.Processed)) {
             uint256 claimed = IWithdrawalQueue(WITHDRAWAL_QUEUE).claim(tokenId);
             if (claimed < netClaimUsdat) revert InsufficientOutput(claimed, netClaimUsdat);
+            instantExitUsdat += claimed;
             _creditTrackedUsdat(claimed);
         } else {
-            // Clear seller's limit price to 0 so STRC drawdowns can never brick settlement, and keep the 50%
-            // reserve guard active until this Requested instant-exit NFT actually settles (blocks M-3 & M-4).
+            // Clear seller's limit price to 0 so STRC drawdowns can never brick settlement, and track exact
+            // Requested instant-exit principal to preserve 25% Requested / 50% total instant-exit reserve caps.
             IWithdrawalQueue(WITHDRAWAL_QUEUE).updateMinSharePrice(tokenId, 0);
-            isInstantExitNft[tokenId] = true;
-            ++activeInstantExitNfts;
+            instantExitNftUsdat[tokenId] = netClaimUsdat;
+            instantExitRequestedUsdat += netClaimUsdat;
             _trackNft(tokenId);
         }
 
@@ -1121,6 +1155,11 @@ contract SaturnBackstopVault {
         spotSusdatOldestTimestamp = 0;
         lastSpotQueueTimestamp = block.timestamp;
         tokenId = IStakedUSDatVault(SUSDAT).requestRedeem(amt, 0);
+        uint256 pendingRequeue = instantExitPendingRequeueUsdat;
+        if (pendingRequeue != 0) {
+            instantExitPendingRequeueUsdat = 0;
+            instantExitNftUsdat[tokenId] = pendingRequeue;
+        }
         _trackNft(tokenId);
 
         emit SpotSusdatQueued(tokenId, amt, expectedUsdat);
@@ -1138,6 +1177,17 @@ contract SaturnBackstopVault {
             revert InvalidNftStatus(uint8(st));
         }
 
+        uint256 reqPrincipal = instantExitNftUsdat[tokenId];
+        if (reqPrincipal != 0) {
+            delete instantExitNftUsdat[tokenId];
+            if (st == IWithdrawalQueue.RequestStatus.Cancelled && shares != 0) {
+                // Keep instantExitRequestedUsdat active until queueSpotSusdat() re-queues & settles returned sUSDat
+                instantExitPendingRequeueUsdat += reqPrincipal;
+            } else {
+                instantExitRequestedUsdat =
+                    instantExitRequestedUsdat > reqPrincipal ? instantExitRequestedUsdat - reqPrincipal : 0;
+            }
+        }
         _untrackNft(tokenId);
         if (st == IWithdrawalQueue.RequestStatus.Cancelled && shares != 0) {
             uint256 actualBal = _bal(SUSDAT);
@@ -1218,6 +1268,13 @@ contract SaturnBackstopVault {
         if (activeTokenIndexPlusOne[tokenId] == 0) revert NftNotTracked(tokenId);
 
         usdatClaimed = IWithdrawalQueue(WITHDRAWAL_QUEUE).claim(tokenId);
+        uint256 reqPrincipal = instantExitNftUsdat[tokenId];
+        if (reqPrincipal != 0) {
+            delete instantExitNftUsdat[tokenId];
+            instantExitRequestedUsdat =
+                instantExitRequestedUsdat > reqPrincipal ? instantExitRequestedUsdat - reqPrincipal : 0;
+            instantExitUsdat += usdatClaimed;
+        }
         _untrackNft(tokenId);
         _creditTrackedUsdat(usdatClaimed);
 
@@ -1236,7 +1293,7 @@ contract SaturnBackstopVault {
         if (lastUsdatArrivalTimestamp != 0 && block.timestamp < unlockAt) {
             revert SolverPriorityActive(unlockAt);
         }
-        // Anchor Curve unwind to max(par - 15 bps, EMA - 5 bps) to block flash-loan self-sandwich extraction
+        // Anchor Curve unwind to max(par - 10 bps, EMA - 5 bps) to block flash-loan self-sandwich extraction
         uint256 parFloor = (usdatAmount * (BPS - MAX_CURVE_UNWIND_DISCOUNT_BPS)) / BPS;
         uint256 emaFloor = (_scaleUsdat(usdatAmount, _usdatEma()) * (BPS - PAR_FILL_FEE_BPS)) / BPS;
         uint256 minAllowed = parFloor > emaFloor ? parFloor : emaFloor;
@@ -1304,6 +1361,10 @@ contract SaturnBackstopVault {
     }
 
     function _reconcileUsdatUnwind(uint256 usdatAmount, uint256 usdcReceived) internal {
+        uint256 ie = instantExitUsdat;
+        if (ie != 0) {
+            instantExitUsdat = ie > usdatAmount ? ie - usdatAmount : 0;
+        }
         uint256 usdatVal = _scaleUsdat(usdatAmount, _usdatEma());
         if (usdcReceived > usdatVal) {
             _addVestingProfit(usdcReceived - usdatVal);
@@ -1451,7 +1512,7 @@ contract SaturnBackstopVault {
             return usdtFromVault + usdcNeeded;
         }
 
-        // AUSD via Uniswap v3 1bp exactOutputSingle (capped at +25 bps above par and clamped to live liquidUsdc)
+        // AUSD via Uniswap v3 1bp exactOutputSingle (capped at +10 bps above par and clamped to live liquidUsdc)
         uint256 maxPegAusd = ((repaidAssets * (BPS + MAX_STABLE_SWAP_PREMIUM_BPS)) / BPS) + 100;
         uint256 capAusd = maxUsdcToDeploy < maxPegAusd ? maxUsdcToDeploy : maxPegAusd;
         uint256 availLiq = liquidUsdc();
@@ -1514,10 +1575,6 @@ contract SaturnBackstopVault {
         }
         activeTokenIds.pop();
         delete activeTokenIndexPlusOne[tokenId];
-        if (isInstantExitNft[tokenId]) {
-            delete isInstantExitNft[tokenId];
-            --activeInstantExitNfts;
-        }
     }
 
     function _safeTransferFrom(address token, address from, address to, uint256 amount) internal {

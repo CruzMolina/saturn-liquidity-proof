@@ -435,17 +435,21 @@ contract SaturnBackstopForkTest {
         require(tokenId == 0 && backstop.activePtCount() == 1, "PT-sUSDat position not tracked");
         require(backstop.grossAssets() > grossBefore + 12_000e6, "PT-sUSDat gross NAV gain too low");
 
-        // Pre-maturity partial AMM drip: unwind a 200k PT chunk (6 decimals) below Pendle's 96% cap -> queue -> claim
-        // Also verifies that the -5.5% ConstantOracle 0.945 haircut pop (~+$8k) is vested over 24h with 0 instant jump!
+        // Pre-maturity partial AMM drip: unwind a low-impact 50k PT chunk (<= 12 bps vs 900s TWAP) -> batch/queue -> claim
+        // Also verifies that the -5.5% ConstantOracle 0.945 haircut pop (~+$2k) is vested over 24h with 0 instant jump!
         uint256 navPreDrip = backstop.totalAssets();
         uint256 unvestedPreDrip = backstop.unvestedProfit();
-        (uint256 susdatOut, uint256 queuedId) = backstop.settleHeldPt(PENDLE_SUSDAT_MKT, 200_000e6, 175_000e18);
-        require(susdatOut >= 175_000e18 && queuedId != 0, "partial PT drip failed");
-        require(backstop.unvestedProfit() > unvestedPreDrip + 5_000e6, "PT-sUSDat haircut pop did not vest");
+        (uint256 susdatOut, uint256 queuedId) = backstop.settleHeldPt(PENDLE_SUSDAT_MKT, 50_000e6, 42_000e18);
+        require(susdatOut >= 42_000e18, "partial PT drip failed");
+        if (queuedId == 0) {
+            (queuedId,) = backstop.queueSpotSusdat();
+        }
+        require(queuedId != 0, "partial PT drip queue failed");
+        require(backstop.unvestedProfit() > unvestedPreDrip + 1_000e6, "PT-sUSDat haircut pop did not vest");
         require(backstop.totalAssets() <= navPreDrip + 10, "PT-sUSDat haircut pop leaked before vesting");
         _processQueueTokenOnFork(queuedId);
         uint256 usdatClaimed = backstop.claimProcessedNft(queuedId);
-        require(usdatClaimed > 175_000e6, "partial PT drip USDat claim too low");
+        require(usdatClaimed > 42_000e6, "partial PT drip USDat claim too low");
 
         emit log_named_uint("WHALE_770K_PT_SUSDAT_seized_PT", seized);
         emit log_named_uint("WHALE_770K_PT_SUSDAT_repaid_USDC", repaid);
@@ -2159,7 +2163,8 @@ contract SaturnBackstopForkTest {
         //    liquidity in the same tx to leave honest LPs >50% illiquid (blocked via transient instantExitThisTx!)
         uint256 whaleShares = _seedBackstopVaultFor(JIT_ATTACKER, 5_000_000e6);
         uint256 liveStrcon = ISTRConOracle(STRCON_ORACLE).getPrice();
-        VM.warp(block.timestamp + 25 hours);
+        uint256 t0 = block.timestamp;
+        VM.warp(t0 + 25 hours);
         VM.mockCall(STRCON_ORACLE, abi.encodeCall(ISTRConOracle.getPrice, ()), abi.encode(liveStrcon));
 
         // Now vault TVL is $6M; selling $1M Requested NFT is ~16.7% util (<25% cap) -> succeeds
@@ -2187,22 +2192,24 @@ contract SaturnBackstopForkTest {
         VM.expectPartialRevert(SaturnBackstopVault.UtilizationLimitExceeded.selector);
         backstop.redeem(whaleShares, JIT_ATTACKER, JIT_ATTACKER);
 
-        // Round-8 M-4: Even after 48 hours (>24h vesting) while the Requested NFT is STILL unsettled,
-        // the reserve guard MUST remain active (`activeInstantExitNfts == 1`)!
+        // Round-8 M-4 / Round-9 M-2: Even after 48 hours (>24h vesting) while the Requested NFT is STILL unsettled,
+        // the 25% Requested reserve guard MUST remain active (`instantExitRequestedUsdat > 0`)!
         VM.warp(block.timestamp + 48 hours);
-        require(backstop.activeInstantExitNfts() == 1, "expected activeInstantExitNfts == 1");
+        require(backstop.instantExitRequestedUsdat() > 900_000e6, "expected instantExitRequestedUsdat tracked");
         VM.expectPartialRevert(SaturnBackstopVault.UtilizationLimitExceeded.selector);
         backstop.redeem(whaleShares, JIT_ATTACKER, JIT_ATTACKER);
 
-        // Honest withdrawal that preserves the 50% reserve cap still succeeds while the Requested NFT settles
+        // Honest withdrawal that preserves the 25% Requested cap still succeeds while the Requested NFT settles
         uint256 maxAllowed = backstop.maxRedeem(JIT_ATTACKER);
         require(maxAllowed > 0 && maxAllowed < whaleShares, "expected partial reserve-safe maxRedeem");
         VM.stopPrank();
 
-        // Once Saturn processes the Requested NFT and claimProcessedNft() settles it, activeInstantExitNfts drops to 0
+        // Once Saturn processes the Requested NFT and claimProcessedNft() settles it, principal migrates cleanly
+        // from instantExitRequestedUsdat -> instantExitUsdat (keeping 50% USDat reserve guard active until unwind!)
         _processQueueTokenOnFork(whaleNft);
-        backstop.claimProcessedNft(whaleNft);
-        require(backstop.activeInstantExitNfts() == 0, "expected activeInstantExitNfts == 0 after claim");
+        uint256 claimed = backstop.claimProcessedNft(whaleNft);
+        require(backstop.instantExitRequestedUsdat() == 0, "expected instantExitRequestedUsdat == 0 after claim");
+        require(backstop.instantExitUsdat() == claimed, "expected principal migrated to instantExitUsdat");
         VM.clearMockedCalls();
     }
 
@@ -2277,7 +2284,8 @@ contract SaturnBackstopForkTest {
         require(okP, "approve procId failed");
         backstop.buyQueuedNft(procId, 0);
         VM.stopPrank();
-        require(backstop.activeInstantExitNfts() == 0, "M-3: Processed NFT incremented activeInstantExitNfts");
+        require(backstop.instantExitRequestedUsdat() == 0, "Processed NFT incremented instantExitRequestedUsdat");
+        require(backstop.instantExitUsdat() > 5_000e6, "Processed NFT did not track instantExitUsdat");
 
         // LP_1 is seasoned (>24h) and can freely withdraw >$500k of liquid USDC (would have been capped at ~$200k under M-3!)
         VM.startPrank(LP_1);
@@ -2349,6 +2357,162 @@ contract SaturnBackstopForkTest {
         require(backstop.activePtCount() == 0, "PT-sUSDat slot not cleared");
         require(backstop.sweepTrackedUsdt() == 0, "expected 0 swept when trackedUsdt == 0");
         VM.clearMockedCalls();
+    }
+
+    // ============ Exploit Regression #29 (Round-9 SBV-H1 & SBV-M2): Processed Whale Drain & Requested 25%->50% Escalation Blocked ============
+
+    function testProcessedWhaleDrainAndRequestedEscalationBlocked() external {
+        // 1. SBV-H1: Honest LP ($1M) + Seasoned Whale ($1M). Whale sells $900k Processed NFT and tries same-tx redeem($1M).
+        _seedBackstopVault(1_000_000e6);
+        uint256 whaleShares = _seedBackstopVaultFor(JIT_ATTACKER, 1_000_000e6);
+        uint256 liveStrcon = ISTRConOracle(STRCON_ORACLE).getPrice();
+        uint256 t0 = block.timestamp;
+        VM.warp(t0 + 25 hours);
+        VM.mockCall(STRCON_ORACLE, abi.encodeCall(ISTRConOracle.getPrice, ()), abi.encode(liveStrcon));
+
+        VM.startPrank(SY_SUSDAT_DONOR);
+        IERC20(SUSDAT).transfer(JIT_ATTACKER, 900_000e18);
+        VM.stopPrank();
+        VM.startPrank(JIT_ATTACKER);
+        uint256 procNft = IStakedUSDatVault(SUSDAT).requestRedeem(900_000e18, 0);
+        VM.stopPrank();
+        _processQueueTokenOnFork(procNft);
+
+        VM.startPrank(JIT_ATTACKER);
+        (bool ok1,) =
+            WITHDRAWAL_QUEUE.call(abi.encodeWithSignature("approve(address,uint256)", address(backstop), procNft));
+        require(ok1, "approve procNft failed");
+        backstop.buyQueuedNft(procNft, 0);
+        uint256 ieUsdat = backstop.instantExitUsdat();
+        require(ieUsdat > 800_000e6, "SBV-H1: Processed NFT not tracked in instantExitUsdat");
+
+        // Same-tx full seasoned redeem would push instantExitUsdat / navAfter to ~88% (>50%) -> MUST revert!
+        VM.expectPartialRevert(SaturnBackstopVault.UtilizationLimitExceeded.selector);
+        backstop.redeem(whaleShares, JIT_ATTACKER, JIT_ATTACKER);
+        VM.stopPrank();
+
+        // Once a PYUSDx solver unwinds the tracked USDat via fillUsdatForUsdc(), instantExitUsdat drops to 0 & whale can exit
+        VM.startPrank(AAVE_USDC_POOL);
+        _safeTransfer(USDC, KEEPER, ieUsdat);
+        VM.stopPrank();
+        VM.startPrank(KEEPER);
+        IERC20(USDC).approve(address(backstop), ieUsdat);
+        backstop.fillUsdatForUsdc(ieUsdat);
+        VM.stopPrank();
+        require(backstop.instantExitUsdat() == 0, "SBV-H1: fillUsdatForUsdc did not clear instantExitUsdat");
+
+        // 2. SBV-M2: Add $2M more seasoned whale liquidity (TVL ~$4M). Selling $950k Requested NFT (~23.75% <= 25%)
+        //    and withdrawing $1.5M in the same tx (would escalate Requested util to ~38% > 25%) MUST revert!
+        uint256 moreWhaleShares = _seedBackstopVaultFor(JIT_ATTACKER, 2_000_000e6);
+        VM.warp(t0 + 50 hours);
+        VM.mockCall(STRCON_ORACLE, abi.encodeCall(ISTRConOracle.getPrice, ()), abi.encode(liveStrcon));
+
+        VM.startPrank(SY_SUSDAT_DONOR);
+        IERC20(SUSDAT).transfer(JIT_ATTACKER, 950_000e18);
+        VM.stopPrank();
+        VM.startPrank(JIT_ATTACKER);
+        uint256 reqNft = IStakedUSDatVault(SUSDAT).requestRedeem(950_000e18, 0);
+        (bool ok2,) =
+            WITHDRAWAL_QUEUE.call(abi.encodeWithSignature("approve(address,uint256)", address(backstop), reqNft));
+        require(ok2, "approve reqNft failed");
+        backstop.buyQueuedNft(reqNft, 0);
+        VM.expectPartialRevert(SaturnBackstopVault.UtilizationLimitExceeded.selector);
+        backstop.withdraw(1_500_000e6, JIT_ATTACKER, JIT_ATTACKER);
+        require(whaleShares + moreWhaleShares > 0, "sanity");
+        VM.stopPrank();
+        VM.clearMockedCalls();
+    }
+
+    // ============ Exploit Regression #30 (Round-9 SBV-M1): $5k Requested NFT Does Not Freeze Seasoned LP Morpho Liquidity ============
+
+    function testRequested5kNftDoesNotFreezeMorphoLiquidity() external {
+        // $10M vault deploys $2.4M into Morpho PT-USDat (24% util). Griefer sells $5.5k Requested NFT.
+        // Seasoned LP_1 MUST still be able to withdraw $7M freely (only $22k = 4x*$5.5k is reserved, not $2.4M!).
+        _seedBackstopVault(10_000_000e6);
+        address ptWhale = address(0xB9001);
+        uint128 ptSh = _createLiquidatablePositionFor(ptWhale, MARKET_PT_USDAT_USDC, 2_400_000e6);
+        VM.startPrank(KEEPER);
+        backstop.liquidateToBackstop(
+            SaturnBackstopVault.BackstopLiquidationParams({
+                marketId: MARKET_PT_USDAT_USDC,
+                borrower: ptWhale,
+                pendleMarket: PENDLE_USDAT_MKT,
+                seizedAssets: 0,
+                repaidShares: ptSh,
+                maxUsdcToDeploy: 2_420_000e6,
+                minUnderlyingOut: 0,
+                minVaultProfitUsdc: 1_000e6,
+                keeperRewardUsdc: 0,
+                maxBlock: block.number,
+                keeper: address(0),
+                holdPtToMaturity: true
+            })
+        );
+        VM.stopPrank();
+
+        uint256 liveStrcon = ISTRConOracle(STRCON_ORACLE).getPrice();
+        VM.warp(block.timestamp + 25 hours);
+        VM.mockCall(STRCON_ORACLE, abi.encodeCall(ISTRConOracle.getPrice, ()), abi.encode(liveStrcon));
+
+        VM.startPrank(SY_SUSDAT_DONOR);
+        IERC20(SUSDAT).transfer(QUEUE_SELLER, 6_000e18);
+        VM.stopPrank();
+        VM.startPrank(QUEUE_SELLER);
+        uint256 smallReq = IStakedUSDatVault(SUSDAT).requestRedeem(6_000e18, 0);
+        (bool okS,) =
+            WITHDRAWAL_QUEUE.call(abi.encodeWithSignature("approve(address,uint256)", address(backstop), smallReq));
+        require(okS, "approve smallReq failed");
+        backstop.buyQueuedNft(smallReq, 0);
+        VM.stopPrank();
+
+        VM.startPrank(LP_1);
+        uint256 lpWithdrawn = backstop.withdraw(7_000_000e6, LP_1, LP_1);
+        require(lpWithdrawn > 0, "SBV-M1: $5.5k Requested NFT froze $2.4M of seasoned LP Morpho liquidity");
+        VM.stopPrank();
+        VM.clearMockedCalls();
+    }
+
+    // ============ Exploit Regression #31 (Round-9 SBV-L1): Sole-LP withdraw() Preserves Unvested Profit ============
+
+    function testSoleLpWithdrawPreservesUnvestedProfit() external {
+        // Sole LP ($200k). After capturing +$175 unvested profit from a $50k Processed NFT and unwinding to
+        // 100% liquid USDC, sole LP calling withdraw(100k) before 24h MUST NOT lose unvested profit to VIRTUAL_SHARES!
+        _seedBackstopVault(200_000e6);
+        VM.startPrank(AAVE_USDC_POOL);
+        _safeTransfer(USDC, KEEPER, 60_000e6);
+        VM.stopPrank();
+
+        VM.startPrank(SY_SUSDAT_DONOR);
+        IERC20(SUSDAT).transfer(QUEUE_SELLER, 50_000e18);
+        VM.stopPrank();
+        VM.startPrank(QUEUE_SELLER);
+        uint256 p2 = IStakedUSDatVault(SUSDAT).requestRedeem(50_000e18, 0);
+        VM.stopPrank();
+        _processQueueTokenOnFork(p2);
+        VM.startPrank(QUEUE_SELLER);
+        (bool ok2,) =
+            WITHDRAWAL_QUEUE.call(abi.encodeWithSignature("approve(address,uint256)", address(backstop), p2));
+        require(ok2, "approve p2 failed");
+        (, uint256 disc2) = backstop.buyQueuedNft(p2, 0);
+        require(disc2 == 40, "expected 40 bps");
+        VM.stopPrank();
+
+        uint256 ie2 = backstop.instantExitUsdat();
+        VM.startPrank(KEEPER);
+        IERC20(USDC).approve(address(backstop), ie2);
+        backstop.fillUsdatForUsdc(ie2);
+        VM.stopPrank();
+
+        VM.warp(block.timestamp + 2 hours); // past 1h lock, still inside 24h vesting!
+        uint256 grossPre = backstop.grossAssets();
+        require(backstop.unvestedProfit() > 100e6, "expected >$100 unvested profit");
+        VM.startPrank(LP_1);
+        backstop.withdraw(200_000e6, LP_1, LP_1);
+        uint256 remAssets = backstop.convertToAssets(backstop.balanceOf(LP_1));
+        VM.stopPrank();
+        require(backstop.unvestedProfit() == 0, "SBV-L1: sole LP withdraw() did not release unvested profit");
+        // Without SBV-L1 fix, withdraw(200k) leaves <$1 in remAssets (losing ~99.9% of ~$175 unvested profit to VIRTUAL_SHARES)
+        require(remAssets > 120e6 && remAssets + 200_000e6 >= grossPre - 2e6, "SBV-L1: unvested profit lost into VIRTUAL_SHARES");
     }
 
     // ============ Exploit Regression #25 (Round-7 M-2): PT-USDat Liquidates & Settles 24/7 During Weekend STRC Freeze ============

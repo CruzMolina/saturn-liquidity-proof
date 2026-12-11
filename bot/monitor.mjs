@@ -149,11 +149,13 @@ async function runOnce(rpc) {
   const usdUsdcBal = toFloat(decodeUint(usdCurveUsdcHex), 6);
 
   // Verify ALL discovered candidate borrowers' exact on-chain position(id, borrower) at blockTag
+  // Even when !st.oracleLive (weekend FeedDeviation() freeze), keep scanning borrowers & surfacing live debt/GQL HF
+  // so searchers aren't blinded right before the Monday-open unfreeze race!
   const verifiedByMarket = new Map();
   await Promise.all(
     marketStates.map(async (st) => {
       const cands = candidatesByMarket.get(st.cfg.id.toLowerCase()) || [];
-      if (cands.length === 0 || !st.oracleLive) return;
+      if (cands.length === 0) return;
       const verified = await Promise.all(
         cands.map(async (c) => {
           const posHex = await rpc.ethCall(
@@ -163,25 +165,34 @@ async function runOnce(rpc) {
           );
           const borrowSharesRaw = decodeUint(posHex, 1);
           const collateralRaw = decodeUint(posHex, 2);
-          const { debtRaw, hf } = calcOnchainHf({
-            collateralRaw,
-            borrowSharesRaw,
-            totalBorrowAssetsRaw: st.totalBorrowAssets,
-            totalBorrowSharesRaw: st.totalBorrowShares,
-            oraclePriceRaw: st.oraclePriceRaw,
-            lltv: st.cfg.lltv,
-          });
+          let debtRaw = 0n;
+          let hf = c.gqlHealthFactor;
+          if (st.oracleLive) {
+            const res = calcOnchainHf({
+              collateralRaw,
+              borrowSharesRaw,
+              totalBorrowAssetsRaw: st.totalBorrowAssets,
+              totalBorrowSharesRaw: st.totalBorrowShares,
+              oraclePriceRaw: st.oraclePriceRaw,
+              lltv: st.cfg.lltv,
+            });
+            debtRaw = res.debtRaw;
+            hf = res.hf;
+          } else if (borrowSharesRaw > 0n && st.totalBorrowShares > 0n) {
+            debtRaw = (borrowSharesRaw * st.totalBorrowAssets + st.totalBorrowShares - 1n) / st.totalBorrowShares;
+          }
           return {
             borrower: c.borrower,
             onchainHf: hf,
             gqlHf: c.gqlHealthFactor,
+            frozenEst: !st.oracleLive,
             debtUsd: toFloat(debtRaw, st.cfg.loanDecimals),
             borrowShares: borrowSharesRaw.toString(),
           };
         })
       );
       const active = verified
-        .filter((v) => v.debtUsd >= 100 && v.onchainHf <= WATCH_HF_THRESHOLD)
+        .filter((v) => v.debtUsd >= 100 && Number.isFinite(v.onchainHf) && v.onchainHf <= WATCH_HF_THRESHOLD)
         .sort((a, b) => a.onchainHf - b.onchainHf);
       if (active.length > 0) verifiedByMarket.set(st.cfg.id.toLowerCase(), active);
     })
@@ -210,14 +221,16 @@ async function runOnce(rpc) {
       ? "⚠️  WATCH     "
       : "✅ HEALTHY   ";
 
+    const minHfLbl = st.oracleLive ? "On-chain Min HF" : "GQL Min HF(frz)";
     console.log(
-      `  ${flag} | ${st.cfg.label.padEnd(25)} | Borrow: $${Math.round(st.borrowUsd).toLocaleString().padStart(10)} | On-chain Min HF: ${hfStr.padStart(7)} | ${oracleNote}`
+      `  ${flag} | ${st.cfg.label.padEnd(25)} | Borrow: $${Math.round(st.borrowUsd).toLocaleString().padStart(10)} | ${minHfLbl}: ${hfStr.padStart(7)} | ${oracleNote}`
     );
 
     for (const t of targets.slice(0, 3)) {
-      const drift = Number.isFinite(t.gqlHf) && Math.abs(t.onchainHf - t.gqlHf) >= 0.002 ? ` (gql ${t.gqlHf.toFixed(4)})` : "";
+      const hfLbl = t.frozenEst ? "gqlHF(frozen)" : "onchainHF";
+      const drift = !t.frozenEst && Number.isFinite(t.gqlHf) && Math.abs(t.onchainHf - t.gqlHf) >= 0.002 ? ` (gql ${t.gqlHf.toFixed(4)})` : "";
       console.log(
-        `      ↳ borrower=${t.borrower} | onchainHF=${t.onchainHf.toFixed(4)}${drift} | debt=$${Math.round(t.debtUsd).toLocaleString()} | borrowShares=${t.borrowShares}`
+        `      ↳ borrower=${t.borrower} | ${hfLbl}=${t.onchainHf.toFixed(4)}${drift} | debt=$${Math.round(t.debtUsd).toLocaleString()} | borrowShares=${t.borrowShares}`
       );
     }
   }

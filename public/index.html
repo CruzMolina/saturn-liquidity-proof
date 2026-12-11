@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Saturn Liquidity &amp; Curator Proof | Ethereum Mainnet Telemetry</title>
+  <title>Saturn Market Structure &amp; Risk Monitor | Ethereum Mainnet Telemetry</title>
   <style>
     :root {
       --bg: #080b11;
@@ -160,8 +160,8 @@
       border-color: rgba(245, 158, 11, 0.45); background: rgba(245, 158, 11, 0.11); color: #fde68a;
     }
 
-    .chart-box { width: 100%; height: 270px; position: relative; }
-    .chart-box svg { width: 100%; height: 100%; display: block; }
+    .chart-box { width: 100%; position: relative; }
+    .chart-box svg { width: 100%; height: auto; display: block; }
 
     .gauge-track {
       height: 12px; border-radius: 999px; background: var(--surface-2);
@@ -224,7 +224,7 @@
       <div class="brand">
         <div class="logo">S</div>
         <div>
-          <h1>Saturn Liquidity &amp; Curator Proof</h1>
+          <h1>Saturn Market Structure &amp; Risk Monitor</h1>
           <div class="sub" id="hdr-sub">Scheduled 6h Ethereum snapshot · verifiable exit depth, per-market Morpho liquidation proof &amp; oracle telemetry</div>
         </div>
       </div>
@@ -342,7 +342,7 @@
                 <th class="num">Sell Size (NAV)</th>
                 <th class="num">USDC Out</th>
                 <th class="num">Slippage (bps)</th>
-                <th class="num" id="col-h4">sUSDat/USDT (420bp)</th>
+                <th class="num" id="col-h4">sUSDat/USDT (&lt;=395bp)</th>
                 <th class="num" id="col-h5">sUSDat/USDC (w/ Oracle)</th>
               </tr>
             </thead>
@@ -461,8 +461,8 @@
           <div class="hint">Models post-trade AdaptiveCurveIRM borrow spikes, oracle-vs-spot haircuts, pure on-chain PendleRouterStatic AMM entry/exit + Curve quotes, and weekend STRC gap shocks</div>
         </div>
         <div style="display:flex; gap:6px; flex-wrap:wrap;">
-          <button class="btn active" id="sim-exit-curve" onclick="setSimExitMode('curve')">Instant Curve Exit</button>
-          <button class="btn" id="sim-exit-queue" onclick="setSimExitMode('queue_curve')">Queue / Maturity → Curve</button>
+          <button class="btn" id="sim-exit-curve" onclick="setSimExitMode('curve')">Instant Curve Exit</button>
+          <button class="btn active" id="sim-exit-queue" onclick="setSimExitMode('queue_curve')">Queue / Maturity → Curve</button>
           <button class="btn" id="sim-exit-kyb" onclick="setSimExitMode('queue_kyb')" title="Requires whitelisted PYUSDx MM/solver par-fill access">Queue / Maturity → Solver (5bp KYB)</button>
         </div>
       </div>
@@ -530,14 +530,14 @@
     <details class="section card" style="padding:14px 18px;">
       <summary style="cursor:pointer; list-style:none; display:flex; flex-wrap:wrap; justify-content:space-between; align-items:center; gap:10px;">
         <div>
-          <strong style="font-size:13px;">Engineering R&amp;D Reference Contracts (Undeployed · Unaudited · 51/51 Live Mainnet Fork-Tested)</strong>
+          <strong style="font-size:13px;">Engineering R&amp;D Reference Contracts (Undeployed · Unaudited · 54/54 Live Mainnet Fork-Tested)</strong>
           <div style="font-size:11.5px; color:var(--muted); margin-top:2px;">Open-source Solidity reference architectures verified in Foundry fork CI; click to view source links (not live deployed TVL).</div>
         </div>
-        <span class="badge neutral">R&amp;D Reference · 51/51 Fork Proofs ▾</span>
+        <span class="badge neutral">R&amp;D Reference · 54/54 Fork Proofs ▾</span>
       </summary>
       <div style="display:flex; gap:8px; flex-wrap:wrap; margin-top:12px; padding-top:10px; border-top:1px solid var(--border);">
         <a class="badge neutral" href="https://github.com/CruzMolina/saturn-liquidity-proof/blob/main/contracts/src/SaturnMorphoLiquidator.sol" target="_blank" rel="noopener noreferrer">SaturnMorphoLiquidator.sol (15/15 Fork) ↗</a>
-        <a class="badge neutral" href="https://github.com/CruzMolina/saturn-liquidity-proof/blob/main/contracts/src/SaturnBackstopVault.sol" target="_blank" rel="noopener noreferrer">SaturnBackstopVault.sol (36/36 Fork) ↗</a>
+        <a class="badge neutral" href="https://github.com/CruzMolina/saturn-liquidity-proof/blob/main/contracts/src/SaturnBackstopVault.sol" target="_blank" rel="noopener noreferrer">SaturnBackstopVault.sol (39/39 Fork) ↗</a>
         <a class="badge neutral" href="https://github.com/CruzMolina/saturn-liquidity-proof/blob/main/bot/monitor.mjs" target="_blank" rel="noopener noreferrer">Read-Only Morpho Monitor (bot/monitor.mjs) ↗</a>
       </div>
     </details>
@@ -923,11 +923,28 @@
       const ptUsdUsdtMkt = morphoMarkets.find((m) => m.label === "PT-USDat-14JAN2027 / USDT");
       const calloutEl = document.getElementById("curator-callout");
 
-      if (!oracle.healthy || !usdcMkt?.oracleLive) {
+      const susCreditForStress = morphoMarkets.filter(
+        (m) => m.primary !== false && (m.collateralKind === "sUSDat" || m.collateralKind === "PT-sUSDat")
+      );
+      const corrLt105 = susCreditForStress.reduce((a, m) => a + (m.hfBuckets?.lt105Usd ?? 0), 0);
+      const corrLt110 = corrLt105 + susCreditForStress.reduce((a, m) => a + (m.hfBuckets?.b105to110Usd ?? 0), 0);
+      const corrLt120 = corrLt110 + susCreditForStress.reduce((a, m) => a + (m.hfBuckets?.b110to120Usd ?? 0), 0);
+      const sharedSusUsdc = pools.curveSusdatUsdc.usdcBalance || 0;
+      const isOracleFrozen = !oracle.healthy || !usdcMkt?.oracleLive;
+      const stressDivider = isOracleFrozen ? "rgba(244,63,94,0.28)" : "rgba(99,102,241,0.2)";
+      const stressLine =
+        `<div style="margin-top:6px;padding-top:6px;border-top:1px solid ${stressDivider};font-size:11.5px;color:var(--muted);">` +
+        `<strong style="color:var(--text);">Correlated STRC Gap Stress (All 3 sUSDat/PT-sUSDat Markets vs ${fmtUsd(sharedSusUsdc)} Shared Curve USDC):</strong> ` +
+        `-4.8% gap (&lt;1.05 HF): <strong style="color:${corrLt105 > sharedSusUsdc ? "var(--red)" : "var(--amber)"};">${fmtUsd(corrLt105)}</strong> · ` +
+        `-9.1% gap (&lt;1.10 HF): <strong style="color:${corrLt110 > sharedSusUsdc ? "var(--red)" : "var(--amber)"};">${fmtUsd(corrLt110)}</strong> · ` +
+        `-16.7% gap (&lt;1.20 HF): <strong style="color:${corrLt120 > sharedSusUsdc ? "var(--red)" : "var(--amber)"};">${fmtUsd(corrLt120)}</strong></div>`;
+
+      if (isOracleFrozen) {
         calloutEl.style.borderColor = "rgba(244, 63, 94, 0.5)";
         calloutEl.style.background = "rgba(244, 63, 94, 0.1)";
         calloutEl.innerHTML =
-          `<strong>Oracle Freeze Active (${oracle.statusText}):</strong> <code>STRConPriceOracle</code> spread is currently <strong>${oracle.deviationBps ?? "—"} bps</strong> (limit ${oracle.deviationLimitBps} bps), reverting <code>getPrice()</code> and halting Morpho borrows, collateral withdrawals (while debt remains), and liquidations on <code>sUSDat</code> markets until feeds reconverge. Secondary Curve pools (<strong>${fmtExactUsd(pools.curveSusdatUsdc.usdcBalance)} USDC</strong> in <code>sUSDat/USDC</code>) remain independently tradable.`;
+          `<strong>Oracle Freeze Active (${oracle.statusText}):</strong> <code>STRConPriceOracle</code> spread is currently <strong>${oracle.deviationBps ?? "—"} bps</strong> (limit ${oracle.deviationLimitBps} bps), reverting <code>getPrice()</code> and halting Morpho borrows, collateral withdrawals (while debt remains), and liquidations on <code>sUSDat</code> markets until feeds reconverge. Secondary Curve pools (<strong>${fmtExactUsd(pools.curveSusdatUsdc.usdcBalance)} USDC</strong> in <code>sUSDat/USDC</code>) remain independently tradable.` +
+          stressLine;
       } else {
         calloutEl.style.borderColor = "rgba(99, 102, 241, 0.35)";
         calloutEl.style.background = "rgba(99, 102, 241, 0.08)";
@@ -940,7 +957,8 @@
         calloutEl.innerHTML =
           `<strong>Curator Takeaway (Live Per-Market Clearance):</strong> ${usdcText} ` +
           `On larger whale markets, 1st-tx secondary-market ceilings clear <strong>${fmtExactUsd(usdtMkt?.maxSingleTxClearUsd)}</strong> on <code>sUSDat/USDT</code>, <strong>${fmtExactUsd(ptSusMkt?.maxSingleTxClearUsd)}</strong> on <code>PT-sUSDat/USDC</code>, <strong>${fmtExactUsd(ptUsdMkt?.maxSingleTxClearUsd)}</strong> on <code>PT-USDat/USDC</code>, and <strong>${fmtExactUsd(ptUsdUsdtMkt?.maxSingleTxClearUsd)}</strong> on <code>PT-USDat/USDT</code>; above Curve's available USDC reserves, larger exits rely on primary <code>USDat</code> arb refill or a standing institutional backstop. ` +
-          `<span style="color:var(--muted);">(Siloed-pool &amp; Pendle cap note: <code>sUSDat</code> + <code>PT-sUSDat</code> share one <strong>${fmtUsd(pools.curveSusdatUsdc.usdcBalance)}</strong> Curve <code>sUSDat/USDC</code> silo and <code>PT-USDat</code> USDC/USDT share one <strong>${fmtUsd(pools.curveUsdatUsdc.usdcBalance)}</strong> Curve <code>USDat/USDC</code> silo; ceilings are non-additive across simultaneous cascades, and pre-maturity PT swaps are additionally bounded by Pendle AMM's 96% <code>MarketProportionTooHigh</code> cap until 1:1 maturity redemption.)</span>`;
+          `<span style="color:var(--muted);">(Siloed-pool &amp; Pendle cap note: <code>sUSDat</code> + <code>PT-sUSDat</code> share one <strong>${fmtUsd(pools.curveSusdatUsdc.usdcBalance)}</strong> Curve <code>sUSDat/USDC</code> silo and <code>PT-USDat</code> USDC/USDT share one <strong>${fmtUsd(pools.curveUsdatUsdc.usdcBalance)}</strong> Curve <code>USDat/USDC</code> silo; ceilings are non-additive across simultaneous cascades, and pre-maturity PT swaps are additionally bounded by Pendle AMM's 96% <code>MarketProportionTooHigh</code> cap until 1:1 maturity redemption.)</span>` +
+          stressLine;
       }
 
       // Dynamic Context Strip (100% live on-chain receipts — zero stale hardcoded copy)
@@ -1303,15 +1321,15 @@
 
       const refLines = isSus
         ? `
-          <line x1="${padL}" y1="${sy(oracleAdjustedCeilingBps)}" x2="${W - padR}" y2="${sy(oracleAdjustedCeilingBps)}" stroke="#06b6d4" stroke-dasharray="5,4" stroke-width="1.5" />
-          <line x1="${padL}" y1="${sy(navSlip86Bps)}" x2="${W - padR}" y2="${sy(navSlip86Bps)}" stroke="#10b981" stroke-dasharray="5,4" stroke-width="1.5" />
-          <line x1="${padL}" y1="${sy(navSlip915Bps)}" x2="${W - padR}" y2="${sy(navSlip915Bps)}" stroke="#f59e0b" stroke-dasharray="5,4" stroke-width="1.5" />
+          <line x1="${padL}" y1="${sy(passUsdcBps)}" x2="${W - padR}" y2="${sy(passUsdcBps)}" stroke="#06b6d4" stroke-dasharray="5,4" stroke-width="1.5" />
+          <line x1="${padL}" y1="${sy(pass86Bps)}" x2="${W - padR}" y2="${sy(pass86Bps)}" stroke="#10b981" stroke-dasharray="5,4" stroke-width="1.5" />
+          <line x1="${padL}" y1="${sy(navSlip915Bps - 25)}" x2="${W - padR}" y2="${sy(navSlip915Bps - 25)}" stroke="#f59e0b" stroke-dasharray="5,4" stroke-width="1.5" />
           <line x1="${padL + 10}" y1="${padT + 8}" x2="${padL + 26}" y2="${padT + 8}" stroke="#06b6d4" stroke-dasharray="4,3" stroke-width="1.5" />
-          <text x="${padL + 32}" y="${padT + 11}" text-anchor="start" fill="#06b6d4" font-size="10" font-family="monospace">sUSDat/USDC 91.5% LLTV (${oracleAdjustedCeilingBps}bp max slip on NAV w/ -5.5% Oracle)</text>
+          <text x="${padL + 32}" y="${padT + 11}" text-anchor="start" fill="#06b6d4" font-size="10" font-family="monospace">sUSDat/USDC 91.5% LLTV (${passUsdcBps}bp net ceiling w/ -5.5% Oracle &amp; +25bp hurdle)</text>
           <line x1="${padL + 10}" y1="${padT + 22}" x2="${padL + 26}" y2="${padT + 22}" stroke="#10b981" stroke-dasharray="4,3" stroke-width="1.5" />
-          <text x="${padL + 32}" y="${padT + 25}" text-anchor="start" fill="#10b981" font-size="10" font-family="monospace">sUSDat/USDT 86% LLTV (420bp max slip on NAV · 1-1/LIF)</text>
+          <text x="${padL + 32}" y="${padT + 25}" text-anchor="start" fill="#10b981" font-size="10" font-family="monospace">sUSDat/USDT 86% LLTV (${pass86Bps}bp net ceiling · 420bp LIF - 25bp hurdle)</text>
           <line x1="${padL + 10}" y1="${padT + 36}" x2="${padL + 26}" y2="${padT + 36}" stroke="#f59e0b" stroke-dasharray="4,3" stroke-width="1.5" />
-          <text x="${padL + 32}" y="${padT + 39}" text-anchor="start" fill="#f59e0b" font-size="10" font-family="monospace">91.5% LLTV Base (255bp max slip on NAV · 1-1/LIF)</text>
+          <text x="${padL + 32}" y="${padT + 39}" text-anchor="start" fill="#f59e0b" font-size="10" font-family="monospace">91.5% LLTV Base (${navSlip915Bps - 25}bp net · 255bp LIF - 25bp hurdle)</text>
         `
         : (() => {
             const hiddenCliff = CHART_ZOOM_EXEC ? allQuotes.find((q) => q.notionalUsd > 350000 && q.exceedsUsdcReserves) : null;
@@ -1331,7 +1349,7 @@
           const clipped = q.slippageBps > maxY;
           const color = !isSus
             ? clipped || q.exceedsUsdcReserves ? "#f43f5e" : q.slippageBps <= 25 ? "#10b981" : "#f59e0b"
-            : q.slippageBps <= navSlip86Bps ? "#10b981" : q.slippageBps <= oracleAdjustedCeilingBps ? "#06b6d4" : "#f43f5e";
+            : q.slippageBps <= pass86Bps ? "#10b981" : q.slippageBps <= passUsdcBps ? "#06b6d4" : "#f43f5e";
           const clipLabel = clipped
             ? `<text x="${sx(q.notionalUsd) - 4}" y="${sy(q.slippageBps) - 7}" text-anchor="end" fill="#f43f5e" font-size="9.5" font-family="monospace">${Math.round(q.slippageBps)}bp</text>`
             : "";
@@ -1340,7 +1358,7 @@
         .join("");
 
       document.getElementById("slippage-chart").innerHTML = `
-        <svg viewBox="0 0 ${W} ${H}" preserveAspectRatio="none">
+        <svg viewBox="0 0 ${W} ${H}" preserveAspectRatio="xMidYMid meet" style="width:100%;height:auto;display:block;">
           <defs>
             <linearGradient id="areaGrad" x1="0" y1="0" x2="0" y2="1">
               <stop offset="0%" stop-color="#6366f1" stop-opacity="0.32" />
@@ -1587,16 +1605,16 @@
       }
 
       const netEl = document.getElementById("sim-net-apy");
-      netEl.textContent = `${netApy >= 0 ? "+" : ""}${netApy.toFixed(2)}%`;
+      netEl.textContent = exceedsIdle ? "Blocked" : `${netApy >= 0 ? "+" : ""}${netApy.toFixed(2)}%`;
       netEl.style.color =
-        underwaterOnEntry || netApy <= 0
+        exceedsIdle || underwaterOnEntry || netApy <= 0
           ? "var(--red)"
-          : exceedsIdle || exceedsCurveUsdc
+          : exceedsCurveUsdc
             ? "var(--amber)"
             : "var(--green)";
       document.getElementById("sim-net-sub").textContent =
         exceedsIdle
-          ? `Blocked (> idle) · Borrow ${preBorrowApy.toFixed(2)}% → ${postBorrowApy.toFixed(2)}%`
+          ? `> idle ${m.loanSymbol} · Hypoth. ${netApy >= 0 ? "+" : ""}${netApy.toFixed(1)}% (${preBorrowApy.toFixed(2)}% → ${postBorrowApy.toFixed(2)}%)`
           : `Borrow ${preBorrowApy.toFixed(2)}% → ${postBorrowApy.toFixed(2)}%${isEstimatedBorrow ? " (est.)" : ""}`;
 
       document.getElementById("sim-tvl").textContent = fmtUsd(totalCollat);

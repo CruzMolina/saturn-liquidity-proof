@@ -679,9 +679,15 @@ async function findOptimalPtLiquidationChunk(rpc, cfg, oraclePriceRaw, maxClearU
       try {
         const seizedPt = calcSeizedBaseUnits(sz, oraclePriceRaw, cfg.lltv);
         const q = await quotePtEndToEnd(rpc, cfg, seizedPt, blockTag, spotRefOutPerPt);
-        return { sz, profit: q.ok ? q.loanOutUsd - sz : -Infinity, pendleImpactBps: q.pendleImpactBps };
+        const collatNotionalUsd = Math.round(toFloat(seizedPt, 6) * toFloat(oraclePriceRaw, 36));
+        return {
+          sz,
+          collatNotionalUsd: collatNotionalUsd > 0 ? collatNotionalUsd : sz,
+          profit: q.ok ? q.loanOutUsd - sz : -Infinity,
+          pendleImpactBps: q.pendleImpactBps,
+        };
       } catch {
-        return { sz, profit: -Infinity, pendleImpactBps: null };
+        return { sz, collatNotionalUsd: sz, profit: -Infinity, pendleImpactBps: null };
       }
     })
   );
@@ -689,7 +695,11 @@ async function findOptimalPtLiquidationChunk(rpc, cfg, oraclePriceRaw, maxClearU
   const pendleImpactQuotes = [];
   for (const r of results) {
     if (r.pendleImpactBps !== null && Number.isFinite(r.pendleImpactBps)) {
-      pendleImpactQuotes.push({ notionalUsd: r.sz, slippageBps: r.pendleImpactBps });
+      pendleImpactQuotes.push({
+        notionalUsd: r.collatNotionalUsd,
+        debtNotionalUsd: r.sz,
+        slippageBps: r.pendleImpactBps,
+      });
     }
     if (r.profit > best.profit) best = r;
   }
