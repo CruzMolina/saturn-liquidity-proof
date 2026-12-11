@@ -140,6 +140,7 @@ contract SaturnBackstopForkTest {
     address private constant PENDLE_SUSDAT_MKT = 0xb6FE0F0811931A38Aa97534BaC3C147437223e38;
     address private constant PENDLE_USDAT_MKT = 0x4cCF6deB3d1895373f604b418fF55d8AdAE8b846;
     address private constant PENDLE_SUSDAT_TWAP_ORACLE = 0x4B5cDfA62998d3347FEBA8374A24D6eaf99BB61E;
+    address private constant CHAINLINK_PYUSD_USD = 0x8f1dF6D7F2db73eECE86a18b4381F4707b918FB1;
     address private constant CURVE_USDAT_USDC = 0xF4d0CF32908b2C7f1021339c43Df0F77f06896d7;
     address private constant CURVE_3POOL = 0xbEbc44782C7dB0a1A60Cb6fe97d0b483032FF1C7;
     address private constant PT_SUSDAT = 0x0b985C624Bb2949432cce77cfD246F01390A0517;
@@ -2119,6 +2120,7 @@ contract SaturnBackstopForkTest {
         uint256 liveStrconPrice = ISTRConOracle(STRCON_ORACLE).getPrice();
         VM.warp(block.timestamp + 25 hours);
         VM.mockCall(STRCON_ORACLE, abi.encodeCall(ISTRConOracle.getPrice, ()), abi.encode(liveStrconPrice));
+        _mockFreshPyusd();
         // Add a small fresh Processed NFT so unvestedProfit() > 0 while liquidUsdc() < grossAssets()
         VM.startPrank(SY_SUSDAT_DONOR);
         IERC20(SUSDAT).transfer(QUEUE_SELLER, 10_000e18);
@@ -2171,6 +2173,7 @@ contract SaturnBackstopForkTest {
         uint256 t0 = block.timestamp;
         VM.warp(t0 + 25 hours);
         VM.mockCall(STRCON_ORACLE, abi.encodeCall(ISTRConOracle.getPrice, ()), abi.encode(liveStrcon));
+        _mockFreshPyusd();
 
         // Now vault TVL is $6M; selling $1M Requested NFT is ~16.7% util (<25% cap) -> succeeds
         VM.startPrank(SY_SUSDAT_DONOR);
@@ -2278,6 +2281,7 @@ contract SaturnBackstopForkTest {
         require(navWeekend > 1_990_000e6, "L-1: PT-USDat deployment shrank strcDustCap and bricked weekend grossAssets()");
         VM.clearMockedCalls();
         VM.mockCall(STRCON_ORACLE, abi.encodeCall(ISTRConOracle.getPrice, ()), abi.encode(liveStrcon));
+        _mockFreshPyusd();
 
         // 3. Round-8 M-3: Attacker sells a $5k Processed NFT and immediately calls fillUsdatForUsdc($5k) ($17.50 grief attempt).
         //    activeInstantExitNfts MUST stay 0, and seasoned LP_1 MUST NOT have their liquid USDC frozen!
@@ -2380,6 +2384,7 @@ contract SaturnBackstopForkTest {
         uint256 t0 = block.timestamp;
         VM.warp(t0 + 25 hours);
         VM.mockCall(STRCON_ORACLE, abi.encodeCall(ISTRConOracle.getPrice, ()), abi.encode(liveStrcon));
+        _mockFreshPyusd();
 
         VM.startPrank(SY_SUSDAT_DONOR);
         IERC20(SUSDAT).transfer(JIT_ATTACKER, 900_000e18);
@@ -2417,6 +2422,7 @@ contract SaturnBackstopForkTest {
         uint256 moreWhaleShares = _seedBackstopVaultFor(JIT_ATTACKER, 2_000_000e6);
         VM.warp(t0 + 50 hours);
         VM.mockCall(STRCON_ORACLE, abi.encodeCall(ISTRConOracle.getPrice, ()), abi.encode(liveStrcon));
+        _mockFreshPyusd();
 
         VM.startPrank(SY_SUSDAT_DONOR);
         IERC20(SUSDAT).transfer(JIT_ATTACKER, 950_000e18);
@@ -2464,6 +2470,7 @@ contract SaturnBackstopForkTest {
         uint256 liveStrcon = ISTRConOracle(STRCON_ORACLE).getPrice();
         VM.warp(block.timestamp + 25 hours);
         VM.mockCall(STRCON_ORACLE, abi.encodeCall(ISTRConOracle.getPrice, ()), abi.encode(liveStrcon));
+        _mockFreshPyusd();
 
         VM.startPrank(SY_SUSDAT_DONOR);
         IERC20(SUSDAT).transfer(QUEUE_SELLER, 6_000e18);
@@ -2680,6 +2687,7 @@ contract SaturnBackstopForkTest {
         uint256 liveStrcon = ISTRConOracle(STRCON_ORACLE).getPrice();
         VM.warp(block.timestamp + 25 hours); // LP_1 is seasoned
         VM.mockCall(STRCON_ORACLE, abi.encodeCall(ISTRConOracle.getPrice, ()), abi.encode(liveStrcon));
+        _mockFreshPyusd();
 
         // Legitimate queue seller fills ~24% Requested cap (~$480k on $2M vault, leaving ~$1.53M liquid USDC)
         VM.startPrank(SY_SUSDAT_DONOR);
@@ -2872,6 +2880,7 @@ contract SaturnBackstopForkTest {
         uint256 liveStrcon = ISTRConOracle(STRCON_ORACLE).getPrice();
         VM.warp(block.timestamp + 25 hours);
         VM.mockCall(STRCON_ORACLE, abi.encodeCall(ISTRConOracle.getPrice, ()), abi.encode(liveStrcon));
+        _mockFreshPyusd();
 
         // Liquidate $300k sUSDat/USDC (~+$20k unvested profit), settle NFT, and unwind all EXCEPT $10k trackedUsdat.
         // Now avail (~$1.01M) > totalAssets (~$1.00M) while $10k illiquid USDat remains (gross - avail = $10k > $1 dust).
@@ -2927,7 +2936,126 @@ contract SaturnBackstopForkTest {
         VM.clearMockedCalls();
     }
 
-    // ============ Proof 38: Basic Safety Reverts ============
+    // ============ Exploit Regression #38 (Round-13 SBV-M1, M2, L1, L3): Multi-Source Peg Guard, Claimed Prune, Dust Exit & Direct NFT Reject ============
+
+    function _mockFreshPyusd() internal {
+        VM.mockCall(
+            CHAINLINK_PYUSD_USD,
+            abi.encodeWithSignature("latestRoundData()"),
+            abi.encode(uint80(1), int256(1e8), block.timestamp, block.timestamp, uint80(1))
+        );
+    }
+
+    function testRound13PegGuardClaimedPruneZeroVestDustAndDirectNftReject() external {
+        _seedBackstopVault(2_000_000e6);
+
+        // 1. SBV-L3: Unsolicited direct safeTransferFrom of sWR NFT to vault (locked == 0) MUST revert ActiveExecution!
+        VM.startPrank(SY_SUSDAT_DONOR);
+        IERC20(SUSDAT).transfer(QUEUE_SELLER, 15_000e18);
+        VM.stopPrank();
+        VM.startPrank(QUEUE_SELLER);
+        uint256 directNft = IStakedUSDatVault(SUSDAT).requestRedeem(15_000e18, 0);
+        (bool okSafe, bytes memory retSafe) = WITHDRAWAL_QUEUE.call(
+            abi.encodeWithSignature("safeTransferFrom(address,address,uint256)", QUEUE_SELLER, address(backstop), directNft)
+        );
+        require(!okSafe && retSafe.length >= 4 && bytes4(retSafe) == SaturnBackstopVault.ActiveExecution.selector, "SBV-L3: direct safeTransferFrom was not rejected");
+
+        // 2. SBV-M1: Both prior-block Curve last_price(0) depeg AND Chainlink PYUSD/USD depeg/staleness block buyQueuedNft()
+        //    even when live Curve get_dy() spot and EMA are lifted to $1.00!
+        (bool okApp,) = WITHDRAWAL_QUEUE.call(abi.encodeWithSignature("approve(address,uint256)", address(backstop), directNft));
+        require(okApp, "approve directNft failed");
+
+        VM.mockCall(CURVE_USDAT_USDC, abi.encodeWithSignature("last_price(uint256)", uint256(0)), abi.encode(uint256(0.97e18)));
+        VM.expectPartialRevert(SaturnBackstopVault.InsufficientOutput.selector);
+        backstop.buyQueuedNft(directNft, 0);
+        VM.clearMockedCalls();
+
+        VM.mockCall(
+            CHAINLINK_PYUSD_USD,
+            abi.encodeWithSignature("latestRoundData()"),
+            abi.encode(uint80(1), int256(97_000_000), block.timestamp, block.timestamp, uint80(1))
+        );
+        VM.expectPartialRevert(SaturnBackstopVault.InsufficientOutput.selector);
+        backstop.buyQueuedNft(directNft, 0);
+        VM.clearMockedCalls();
+
+        // Buy directNft cleanly under normal peg
+        backstop.buyQueuedNft(directNft, 0);
+        VM.stopPrank();
+        uint256 navWithReq = backstop.grossAssets();
+
+        // 3. SBV-M2: Simulate external/operator-pushed Claimed transition transferring 14,500 USDat to vault.
+        //    Pre-prune grossAssets() MUST NOT drop, and pruneInactiveNft() MUST credit trackedUsdat & instantExitUsdat!
+        uint256 pushedUsdat = 14_500e6;
+        VM.startPrank(SY_USDAT_DONOR);
+        IERC20(USDAT).transfer(address(backstop), pushedUsdat);
+        VM.stopPrank();
+        VM.mockCall(
+            WITHDRAWAL_QUEUE,
+            abi.encodeCall(IWithdrawalQueue.requests, (directNft)),
+            abi.encode(uint256(15_000e18), pushedUsdat, block.timestamp, uint256(0), IWithdrawalQueue.RequestStatus.Claimed)
+        );
+        uint256 navPrePrune = backstop.grossAssets();
+        require(navPrePrune + 2_000e6 >= navWithReq, "SBV-M2: external Claimed NFT caused NAV cliff pre-prune");
+
+        backstop.pruneInactiveNft(directNft);
+        VM.clearMockedCalls();
+        require(backstop.activeNftCount() == 0, "SBV-M2: Claimed NFT not untracked");
+        require(backstop.instantExitUsdat() == pushedUsdat, "SBV-M2: pruneInactiveNft dropped instantExitUsdat");
+        require(backstop.grossAssets() + 2_000e6 >= navWithReq, "SBV-M2: pruneInactiveNft dropped claimed USDat from NAV");
+
+        // Unwind pushedUsdat via solver and execute a USDT liquidation to leave sub-$1 trackedUsdt dust
+        VM.startPrank(AAVE_USDC_POOL);
+        _safeTransfer(USDC, KEEPER, pushedUsdat);
+        VM.stopPrank();
+        VM.startPrank(KEEPER);
+        IERC20(USDC).approve(address(backstop), pushedUsdat);
+        backstop.fillUsdatForUsdc(pushedUsdat);
+        VM.stopPrank();
+
+        // 4. SBV-L1: Sole-LP <= $1 USDT dust full redeem MUST succeed even when vestingProfitAmount == 0!
+        uint128 usdtShares = _createLiquidatablePosition(MARKET_SUSDAT_USDT, 150_000e6);
+        VM.startPrank(KEEPER);
+        (,,,, uint256 tidU) = backstop.liquidateToBackstop(
+            SaturnBackstopVault.BackstopLiquidationParams({
+                marketId: MARKET_SUSDAT_USDT,
+                borrower: BORROWER,
+                pendleMarket: address(0),
+                seizedAssets: 0,
+                repaidShares: usdtShares,
+                maxUsdcToDeploy: 155_000e6,
+                minUnderlyingOut: 0,
+                minVaultProfitUsdc: 1_000e6,
+                keeperRewardUsdc: 0,
+                maxBlock: block.number,
+                keeper: address(0),
+                holdPtToMaturity: false
+            })
+        );
+        VM.stopPrank();
+        _processQueueTokenOnFork(tidU);
+        uint256 claimedU = backstop.claimProcessedNft(tidU);
+        VM.startPrank(AAVE_USDC_POOL);
+        _safeTransfer(USDC, KEEPER, claimedU);
+        VM.stopPrank();
+        VM.startPrank(KEEPER);
+        IERC20(USDC).approve(address(backstop), claimedU);
+        backstop.fillUsdatForUsdc(claimedU);
+        VM.stopPrank();
+
+        VM.warp(block.timestamp + 2 hours);
+        // Partial withdraw() zeroes vestingProfitAmount while leaving sub-$1 trackedUsdt dust
+        VM.startPrank(LP_1);
+        backstop.withdraw(1_000e6, LP_1, LP_1);
+        require(backstop.unvestedProfit() == 0, "expected vestingProfitAmount == 0 after partial sole-LP withdraw");
+        uint256 remShares = backstop.balanceOf(LP_1);
+        require(backstop.maxRedeem(LP_1) == remShares, "SBV-L1: maxRedeem did not allow full sole-LP exit with zero vesting");
+        uint256 out = backstop.redeem(remShares, LP_1, LP_1);
+        VM.stopPrank();
+        require(out > 1_999_000e6 && backstop.totalSupply() == 0, "SBV-L1: sole-LP full redeem failed with zero vesting");
+    }
+
+    // ============ Proof 39: Basic Safety Reverts ============
 
     function testBackstopSafetyReverts() external {
         VM.expectRevert(SaturnBackstopVault.BadCallback.selector);

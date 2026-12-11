@@ -4,6 +4,7 @@ import { fileURLToPath } from "node:url";
 import {
   RpcClient,
   SELECTORS,
+  computeAdaptiveCurveIrm,
   padUint,
   padInt,
   padAddress,
@@ -484,7 +485,7 @@ async function quoteUsdatRawOut(rpc, usdatRaw, loanSymbol, blockTag) {
   return { ok: true, usdcOut, loanOut: usdcOut };
 }
 
-async function quoteCurveSusdatAtNav(rpc, usdNotional, nav, blockTag) {
+async function quoteCurveSusdatAtNav(rpc, usdNotional, nav, blockTag, { haircutRatio = 0.945, usdtHopBps = 1 } = {}) {
   const shares = BigInt(Math.round((usdNotional / nav) * 1e6)) * 10n ** 12n;
   const q = await quoteSusdatSharesOut(rpc, shares, "USDC", blockTag);
   if (!q.ok) {
@@ -499,10 +500,10 @@ async function quoteCurveSusdatAtNav(rpc, usdNotional, nav, blockTag) {
     };
   }
   const slippageBps = ((usdNotional - q.usdcOut) / usdNotional) * 10000;
-  // Align snapshot PASS flags with Section 1 & UI's +25 bps net liquidator profit hurdle
-  // (sUSDat/USDC 91.5% LLTV includes ConstantOracle 0.945 -5.5% haircut)
-  const maxSlip86Bps = (1 - 1 / morphoLif(0.86)) * 10000 - 25;
-  const maxSlip915OracleAdjBps = (1 - 0.945 / morphoLif(0.915)) * 10000 - 25;
+  // Align snapshot PASS flags dynamically with Section 1 & UI's +25 bps net liquidator profit hurdle
+  // (86% LLTV sUSDat/USDT includes Curve 3pool USDT hop; 91.5% LLTV sUSDat/USDC uses live oracle-vs-NAV ratio)
+  const maxSlip86Bps = (1 - 1 / morphoLif(0.86)) * 10000 - 25 - usdtHopBps;
+  const maxSlip915OracleAdjBps = (1 - haircutRatio / morphoLif(0.915)) * 10000 - 25;
   return {
     notionalUsd: usdNotional,
     sharesIn: Number((usdNotional / nav).toFixed(2)),
@@ -784,18 +785,27 @@ async function resolveNavFallback(rpc, blockTag) {
 }
 
 async function collectPools(rpc, sharePriceUsd, blockTag) {
-  const [susBal0, susBal1, usdBal0, usdBal1, fluidDex49] = await Promise.all([
+  const [susBal0, susBal1, usdBal0, usdBal1, fluidDex49, susUsdcOrcRes, usdt3PoolRes] = await Promise.all([
     rpc.ethCall(ADDRESSES.CURVE_SUSDAT_USDC, SELECTORS.balances + padUint(0), blockTag),
     rpc.ethCall(ADDRESSES.CURVE_SUSDAT_USDC, SELECTORS.balances + padUint(1), blockTag),
     rpc.ethCall(ADDRESSES.CURVE_USDAT_USDC, SELECTORS.balances + padUint(0), blockTag),
     rpc.ethCall(ADDRESSES.CURVE_USDAT_USDC, SELECTORS.balances + padUint(1), blockTag),
     collectFluidDex49(rpc, blockTag),
+    rpc.tryEthCall("0x5228F1C53475EC7a7Be9099B5bC549268016461d", SELECTORS.price, blockTag),
+    rpc.tryEthCall(ADDRESSES.CURVE_3POOL, SELECTORS.getDyInt + padInt(1) + padInt(2) + padUint(100_000n * 10n ** 6n), blockTag),
   ]);
 
   const resolvedNav = sharePriceUsd
     ? { nav: sharePriceUsd, source: "vault-onchain" }
     : await resolveNavFallback(rpc, blockTag);
   const nav = resolvedNav.nav;
+  const liveHaircutRatio =
+    susUsdcOrcRes.ok && nav > 0
+      ? Math.min(1.0, toFloat(decodeUint(susUsdcOrcRes.result), 24) / nav)
+      : 0.945;
+  const liveUsdtHopBps = usdt3PoolRes.ok
+    ? Math.max(0, ((100_000 - toFloat(decodeUint(usdt3PoolRes.result), 6)) / 100_000) * 10000)
+    : 1;
 
   const susCurveUsdc = toFloat(decodeUint(susBal0), 6);
   const susCurveShares = toFloat(decodeUint(susBal1), 18);
@@ -807,9 +817,10 @@ async function collectPools(rpc, sharePriceUsd, blockTag) {
 
   const susSizes = [10_000, 25_000, 50_000, 100_000, 200_000, 350_000, 500_000, 750_000, 1_000_000];
   const susBuySizes = [10_000, 25_000, 50_000, 100_000, 250_000, 500_000];
+  const quoteOpts = { haircutRatio: liveHaircutRatio, usdtHopBps: liveUsdtHopBps };
   const [susSpotQuote, susCurveQuotesRaw, susBuyQuotes] = await Promise.all([
-    quoteCurveSusdatAtNav(rpc, 100, nav, blockTag),
-    Promise.all(susSizes.map((sz) => quoteCurveSusdatAtNav(rpc, sz, nav, blockTag))),
+    quoteCurveSusdatAtNav(rpc, 100, nav, blockTag, quoteOpts),
+    Promise.all(susSizes.map((sz) => quoteCurveSusdatAtNav(rpc, sz, nav, blockTag, quoteOpts))),
     Promise.all(
       susBuySizes.map(async (sz) => {
         const dx = BigInt(sz) * 10n ** 6n;
@@ -871,6 +882,7 @@ async function collectPools(rpc, sharePriceUsd, blockTag) {
       navUsedUsd: Number(nav.toFixed(6)),
       navSource: resolvedNav.source,
       spotDiscountBps: susSpotDiscountBps,
+      usdt3PoolHopBps: Number(liveUsdtHopBps.toFixed(2)),
       usdcBalance: Number(susCurveUsdc.toFixed(2)),
       susdatBalanceShares: Number(susCurveShares.toFixed(2)),
       susdatBalanceUsd: Number(susCurveSusdatUsd.toFixed(2)),
@@ -956,12 +968,10 @@ async function collectMorpho(rpc, sharePriceUsd, blockTag, blockTimestamp) {
           usedRestFallback = true;
         }
         const uRaw = st.utilPct / 100;
-        const err = uRaw > 0.9 ? (uRaw - 0.9) / 0.1 : (uRaw - 0.9) / 0.9;
-        const coeff = uRaw > 0.9 ? 3 : 0.75;
-        const borrowRatePerSec = rateAtTarget * (1 + coeff * err);
         const elapsed = blockTimestamp > st.lastUpdate ? blockTimestamp - st.lastUpdate : 0;
-        if (elapsed > 0 && st.borrowUsd > 0 && Number.isFinite(borrowRatePerSec) && borrowRatePerSec > 0) {
-          const interestUsd = st.borrowUsd * (Math.exp(borrowRatePerSec * elapsed) - 1);
+        const irm = computeAdaptiveCurveIrm({ util: uRaw, elapsed, rateAtTargetPerSec: rateAtTarget });
+        if (elapsed > 0 && st.borrowUsd > 0 && Number.isFinite(irm.avgBorrowRatePerSec) && irm.avgBorrowRatePerSec > 0) {
+          const interestUsd = st.borrowUsd * (Math.exp(irm.avgBorrowRatePerSec * elapsed) - 1);
           if (Number.isFinite(interestUsd) && interestUsd > 0) {
             st.borrowUsd += interestUsd;
             st.supplyUsd += interestUsd;
@@ -970,13 +980,12 @@ async function collectMorpho(rpc, sharePriceUsd, blockTag, blockTimestamp) {
           }
         }
         const u = st.utilPct / 100;
-        const errPost = u > 0.9 ? (u - 0.9) / 0.1 : (u - 0.9) / 0.9;
-        const coeffPost = u > 0.9 ? 3 : 0.75;
-        const postRatePerSec = rateAtTarget * (1 + coeffPost * errPost);
-        const borrowApyPct = (Math.exp(postRatePerSec * 31536000) - 1) * 100;
+        const effectiveRateAtTarget = irm.endRateAtTargetPerSec || rateAtTarget;
+        const postIrm = computeAdaptiveCurveIrm({ util: u, elapsed: 0, rateAtTargetPerSec: effectiveRateAtTarget });
+        const borrowApyPct = (Math.exp(postIrm.endBorrowRatePerSec * 31536000) - 1) * 100;
         const supplyApyPct = borrowApyPct * u * (1 - fee);
         restRates[cfg.id.toLowerCase()] = {
-          rateAtTargetPerSec: rateAtTarget,
+          rateAtTargetPerSec: effectiveRateAtTarget,
           feePct: Number((fee * 100).toFixed(2)),
           borrowApyPct: Number(borrowApyPct.toFixed(2)),
           supplyApyPct: Number(supplyApyPct.toFixed(2)),
@@ -1279,7 +1288,7 @@ async function collectPendle() {
   const out = [];
   for (const m of data.markets || []) {
     const name = m.name || "";
-    if (!/usdat/i.test(name)) continue;
+    if (name !== "sUSDat" && name !== "USDat") continue;
     const d = m.details || {};
     out.push({
       name,

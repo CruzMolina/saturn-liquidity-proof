@@ -10,6 +10,7 @@ interface Vm {
     function store(address, bytes32, bytes32) external;
     function expectRevert() external;
     function expectRevert(bytes4) external;
+    function expectPartialRevert(bytes4) external;
     function expectRevert(bytes calldata) external;
     function coinbase(address newCoinbase) external;
     function warp(uint256 newTimestamp) external;
@@ -591,6 +592,32 @@ contract SaturnLiquidatorForkTest {
         );
         (, uint128 remShares,) = IMorphoFull(MORPHO).position(MARKET_SUSDAT_USDC, BORROWER);
         require(remShares == 0 && seized > 0 && repaid >= 39_900e6 && profit > 100e6, "SML-L1 debt clamping failed");
+    }
+
+    // ---- 17. Round-13 SML-L1: Heavy front-run where scaledGross <= maxUsdcForCoinbase reverts instead of truncating minLoanOut to 0 ----
+    function testCoinbaseBudgetExceedingClampedMinLoanOutReverts() external {
+        // Position has $5k debt; searcher requested 200x ($1M) with $10k coinbase budget and $990k minLoanOut.
+        // Scaled gross (~$5k) <= maxUsdcForCoinbase ($10k) -> MUST revert InsufficientSwapOutput instead of setting minLoanOut=0!
+        (, uint128 totalCollateral) = _createLiquidatablePosition(MARKET_SUSDAT_USDT, 5_000e6);
+
+        VM.expectPartialRevert(SaturnMorphoLiquidator.InsufficientSwapOutput.selector);
+        liquidator.liquidate(
+            SaturnMorphoLiquidator.LiquidationParams({
+                marketId: MARKET_SUSDAT_USDT,
+                borrower: BORROWER,
+                pendleMarket: address(0),
+                seizedAssets: uint256(totalCollateral) * 200,
+                repaidShares: 0,
+                minUnderlyingOut: 0,
+                minUsdcOut: 0,
+                minLoanOut: 990_000e6,
+                minProfit: 0,
+                coinbasePaymentWei: 0.01 ether,
+                maxUsdcForCoinbase: 10_000e6,
+                maxBlock: block.number,
+                recipient: SEARCHER
+            })
+        );
     }
 
     function testDirectEthTransferReverts() external {

@@ -416,6 +416,9 @@ contract SaturnMorphoLiquidator {
         if (scaleNum < scaleDen) {
             if (params.coinbasePaymentWei != 0) {
                 uint256 scaledGross = ((params.minLoanOut + params.maxUsdcForCoinbase) * scaleNum) / scaleDen;
+                if (params.minLoanOut != 0 && scaledGross <= params.maxUsdcForCoinbase) {
+                    revert InsufficientSwapOutput(scaledGross, params.maxUsdcForCoinbase + 1);
+                }
                 effMinLoanOut = scaledGross > params.maxUsdcForCoinbase ? scaledGross - params.maxUsdcForCoinbase : 0;
             } else {
                 effMinLoanOut = (params.minLoanOut * scaleNum) / scaleDen;

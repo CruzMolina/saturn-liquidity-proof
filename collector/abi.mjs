@@ -2,10 +2,44 @@
 
 const DEFAULT_RPCS = [
   process.env.ETH_RPC_URL,
-  "https://eth.drpc.org",
   "https://ethereum-rpc.publicnode.com",
+  "https://1rpc.io/eth",
+  "https://eth.llamarpc.com",
+  "https://eth.drpc.org",
   "https://rpc.ankr.com/eth",
 ].filter(Boolean);
+
+// Exact Morpho AdaptiveCurveIRM average-rate + end-rate integration over elapsed seconds
+// (matches Morpho AdaptiveCurveIrm.sol: TARGET_UTIL=0.9, ADJUSTMENT_SPEED=50/yr, Simpson's rule avg).
+const MORPHO_ADJUSTMENT_SPEED = 50 / 31_536_000;
+const MORPHO_MIN_RATE_AT_TARGET = 0.001 / 31_536_000;
+const MORPHO_MAX_RATE_AT_TARGET = 2.0 / 31_536_000;
+
+export function computeAdaptiveCurveIrm({ util, elapsed, rateAtTargetPerSec }) {
+  const u = Math.max(0, Math.min(1, util));
+  const err = u > 0.9 ? (u - 0.9) / 0.1 : (u - 0.9) / 0.9;
+  const coeff = u > 0.9 ? 3.0 : 0.75;
+  const curveMult = 1 + coeff * err;
+  const startRate = Math.max(MORPHO_MIN_RATE_AT_TARGET, Math.min(MORPHO_MAX_RATE_AT_TARGET, rateAtTargetPerSec));
+  if (!Number.isFinite(startRate) || startRate <= 0) {
+    return { avgBorrowRatePerSec: 0, endRateAtTargetPerSec: 0, endBorrowRatePerSec: 0 };
+  }
+  const dt = Math.max(0, elapsed || 0);
+  if (dt === 0 || err === 0) {
+    const r = startRate * curveMult;
+    return { avgBorrowRatePerSec: r, endRateAtTargetPerSec: startRate, endBorrowRatePerSec: r };
+  }
+  const linearAdaptation = MORPHO_ADJUSTMENT_SPEED * err * dt;
+  const clampRate = (v) => Math.max(MORPHO_MIN_RATE_AT_TARGET, Math.min(MORPHO_MAX_RATE_AT_TARGET, v));
+  const endRateAtTarget = clampRate(startRate * Math.exp(linearAdaptation));
+  const midRateAtTarget = clampRate(startRate * Math.exp(linearAdaptation / 2));
+  const avgRateAtTarget = (startRate + endRateAtTarget + 2 * midRateAtTarget) / 4;
+  return {
+    avgBorrowRatePerSec: avgRateAtTarget * curveMult,
+    endRateAtTargetPerSec: endRateAtTarget,
+    endBorrowRatePerSec: endRateAtTarget * curveMult,
+  };
+}
 
 export const SELECTORS = {
   asset: "0x38d52e0f",

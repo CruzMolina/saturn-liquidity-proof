@@ -11,6 +11,7 @@
 import {
   RpcClient,
   SELECTORS,
+  computeAdaptiveCurveIrm,
   padUint,
   padAddress,
   padBytes32,
@@ -139,11 +140,13 @@ function accrueBorrowAssets({ totalSupplyAssets, totalBorrowAssets, lastUpdate, 
     return totalBorrowAssets;
   }
   const u = Math.min(1.0, Number(totalBorrowAssets) / Number(totalSupplyAssets));
-  const err = u > 0.9 ? (u - 0.9) / 0.1 : (u - 0.9) / 0.9;
-  const coeff = u > 0.9 ? 3.0 : 0.75;
-  const rPerSec = (Number(rateAtTargetRaw) / 1e18) * (1 + coeff * err);
-  if (!Number.isFinite(rPerSec) || rPerSec <= 0) return totalBorrowAssets;
-  const growthFactor = Math.exp(rPerSec * elapsed);
+  const { avgBorrowRatePerSec } = computeAdaptiveCurveIrm({
+    util: u,
+    elapsed,
+    rateAtTargetPerSec: Number(rateAtTargetRaw) / 1e18,
+  });
+  if (!Number.isFinite(avgBorrowRatePerSec) || avgBorrowRatePerSec <= 0) return totalBorrowAssets;
+  const growthFactor = Math.exp(avgBorrowRatePerSec * elapsed);
   const accrued = BigInt(Math.ceil(Number(totalBorrowAssets) * growthFactor));
   return accrued > totalBorrowAssets ? accrued : totalBorrowAssets;
 }
@@ -163,15 +166,20 @@ function calcOnchainHf({ collateralRaw, borrowSharesRaw, totalBorrowAssetsRaw, t
 
 async function computeShadowPricesForFreeze(rpc, oracle, blockTag) {
   // Reconstruct live shadow sUSDat share price directly from STRCon balance + USDat cash + min(primary, reference) feed
-  // so searchers see exact Monday-open liquidatable positions even while STRConPriceOracle reverts FeedDeviation().
+  // and scale Pendle PT-sUSDat using live pyIndexStored() + proportional STRC drawdown so weekend gaps (-2% to -6%+)
+  // propagate accurately even while STRConPriceOracle reverts FeedDeviation().
   try {
-    const shadowStrcUsd = Math.min(oracle.primaryPriceUsd || Infinity, oracle.referencePriceUsd || Infinity);
+    const p1 = oracle.primaryPriceUsd || 0;
+    const p2 = oracle.referencePriceUsd || 0;
+    const shadowStrcUsd = Math.min(p1 || Infinity, p2 || Infinity);
+    const refHighStrcUsd = Math.max(p1, p2);
     if (!Number.isFinite(shadowStrcUsd) || shadowStrcUsd <= 0) return null;
-    const [assetHex, usdatHex, supHex, ptTwapRes] = await Promise.all([
+    const [assetHex, usdatHex, supHex, ptTwapRes, ptPyRes] = await Promise.all([
       rpc.ethCall(ADDRESSES.STRCON_MODULE, SELECTORS.asset, blockTag),
       rpc.ethCall(ADDRESSES.SUSDAT, SELECTORS.usdatBalance, blockTag),
       rpc.ethCall(ADDRESSES.SUSDAT, SELECTORS.totalSupply, blockTag),
       rpc.tryEthCall(ADDRESSES.PT_SUSDAT_PENDLE_FEED, SELECTORS.latestRoundData, blockTag),
+      rpc.tryEthCall(ADDRESSES.PT_SUSDAT_YT, SELECTORS.pyIndexStored, blockTag),
     ]);
     const strconToken = decodeAddress(assetHex);
     const strconBalHex = await rpc.ethCall(
@@ -184,8 +192,10 @@ async function computeShadowPricesForFreeze(rpc, oracle, blockTag) {
     const susSupply = toFloat(decodeUint(supHex), 18);
     if (susSupply <= 0) return null;
     const shadowSusNav = (strconBal * shadowStrcUsd + usdatBal) / susSupply;
+    const refHighSusNav = refHighStrcUsd > 0 ? (strconBal * refHighStrcUsd + usdatBal) / susSupply : shadowSusNav;
     const ptTwapUsd = ptTwapRes.ok ? toFloat(decodeInt(ptTwapRes.result, 1), 18) : null;
-    return { shadowStrcUsd, shadowSusNav, ptTwapUsd };
+    const ptPyIndex = ptPyRes.ok ? toFloat(decodeUint(ptPyRes.result), 6) : null;
+    return { shadowStrcUsd, shadowSusNav, refHighSusNav, ptTwapUsd, ptPyIndex };
   } catch {
     return null;
   }
@@ -298,10 +308,15 @@ async function runOnce(rpc) {
           const factor = st.cfg.oracleAddress.toLowerCase() === SUSDAT_USDC_CONSTANT_ORACLE ? 0.945 : 1.0;
           shadowPriceUsd = shadowCtx.shadowSusNav * factor;
         } else if (st.cfg.collateralKind === "PT-sUSDat") {
-          // Bound PT-sUSDat shadow price by min(Pendle TWAP, shadowSusNav) * 0.945 so weekend STRC gaps propagate even if TWAP freezes
+          // Propagate STRC gap into PT-sUSDat using BOTH Pendle pyIndex high-watermark redemption cap
+          // (shadowSusNav / pyIndex) and proportional TWAP scaling (ptTwapUsd * shadowSusNav / refHighSusNav).
+          const pyIndex = shadowCtx.ptPyIndex && shadowCtx.ptPyIndex > 0 ? shadowCtx.ptPyIndex : 1.06;
+          const pyCapUsd = shadowCtx.shadowSusNav / pyIndex;
+          const navRatio =
+            shadowCtx.refHighSusNav > 0 ? Math.min(1.0, shadowCtx.shadowSusNav / shadowCtx.refHighSusNav) : 1.0;
           const ptBaseUsd = shadowCtx.ptTwapUsd
-            ? Math.min(shadowCtx.ptTwapUsd, shadowCtx.shadowSusNav)
-            : shadowCtx.shadowSusNav * 0.96;
+            ? Math.min(shadowCtx.ptTwapUsd * navRatio, pyCapUsd)
+            : pyCapUsd;
           shadowPriceUsd = ptBaseUsd * 0.945;
         }
       }

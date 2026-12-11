@@ -30,7 +30,7 @@ jobs:
 
       - name: Collect live on-chain Ethereum snapshot
         env:
-          ETH_RPC_URL: ${{ secrets.ETH_RPC_URL || 'https://eth.drpc.org' }}
+          ETH_RPC_URL: ${{ secrets.ETH_RPC_URL }}
         run: npm run collect
 
       - name: Commit updated snapshot.json and history.jsonl when changed
