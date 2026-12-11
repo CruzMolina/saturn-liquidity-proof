@@ -1156,7 +1156,7 @@ contract SaturnBackstopVault {
     {
         if (IStakedUSDatVault(SUSDAT).isRestricted(msg.sender)) revert RestrictedSender();
         // Multi-source circuit-breaker: Curve EMA, prior-block last_price, live spot, and Chainlink PYUSD/USD >= $0.997
-        // (strictly tighter than 40 bps Processed NFT discount, defeating single-block flash-loan bypasses)
+        // (strictly tighter than 40 bps Processed NFT discount; blocks PYUSD depegs immediately and cross-block Curve flash lifts from block N+1)
         (uint256 effPrice, uint256 emaPrice) = _usdatPriceGuard();
         if (effPrice < 0.997e18) revert InsufficientOutput(effPrice, 0.997e18);
 
@@ -1375,10 +1375,7 @@ contract SaturnBackstopVault {
             delete instantExitNftShares[tokenId];
             instantExitRequestedShares =
                 instantExitRequestedShares > reqShares ? instantExitRequestedShares - reqShares : 0;
-            uint256 ieClaim = totalNftShares > reqShares && totalNftShares != 0
-                ? (usdatClaimed * reqShares) / totalNftShares
-                : usdatClaimed;
-            instantExitUsdat += ieClaim;
+            instantExitUsdat += _ieProRata(reqShares, totalNftShares, usdatClaimed);
         }
         _untrackNft(tokenId);
         _creditTrackedUsdat(usdatClaimed);
@@ -1603,7 +1600,8 @@ contract SaturnBackstopVault {
             uint256 checkOut = _curve3GetDy(1, 2, usdcNeeded);
             if (checkOut == 0) revert InsufficientOutput(0, usdtShortfall);
             if (checkOut < usdtShortfall || checkOut > usdtShortfall + 100) {
-                usdcNeeded = ((usdcNeeded * usdtShortfall) / checkOut) + 100;
+                uint256 pad = checkOut < usdtShortfall ? (usdtShortfall / 1e6) + 100 : 100;
+                usdcNeeded = ((usdcNeeded * usdtShortfall) / checkOut) + pad;
             }
             if (usdcNeeded > capUsdc) revert InsufficientOutput(capUsdc, usdcNeeded);
 

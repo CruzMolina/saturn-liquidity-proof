@@ -700,7 +700,7 @@ async function findMaxPtLiquidationUsd(rpc, cfg, oraclePriceRaw, blockTag, spotR
   return best;
 }
 
-async function findOptimalPtLiquidationChunk(rpc, cfg, oraclePriceRaw, maxClearUsd, blockTag, spotRefOutPerPt) {
+async function findOptimalPtLiquidationChunk(rpc, cfg, oraclePriceRaw, maxClearUsd, blockTag, spotRefOutPerPt, spotPtUsd = null) {
   if (!maxClearUsd || maxClearUsd < 10_000) {
     return { optimalChunkUsd: null, maxProfitUsd: null, pendleImpactQuotes: [] };
   }
@@ -710,7 +710,8 @@ async function findOptimalPtLiquidationChunk(rpc, cfg, oraclePriceRaw, maxClearU
       try {
         const seizedPt = calcSeizedBaseUnits(sz, oraclePriceRaw, cfg.lltv);
         const q = await quotePtEndToEnd(rpc, cfg, seizedPt, blockTag, spotRefOutPerPt);
-        const collatNotionalUsd = Math.round(toFloat(seizedPt, 6) * toFloat(oraclePriceRaw, 36));
+        const unitPtUsd = spotPtUsd && spotPtUsd > 0 ? spotPtUsd : toFloat(oraclePriceRaw, 36);
+        const collatNotionalUsd = Math.round(toFloat(seizedPt, 6) * unitPtUsd);
         return {
           sz,
           collatNotionalUsd: collatNotionalUsd > 0 ? collatNotionalUsd : sz,
@@ -1213,45 +1214,61 @@ async function collectMorpho(rpc, sharePriceUsd, blockTag, blockTimestamp) {
           status: netMarginBps >= 25 ? "CLEARS_PROFITABLY" : "PARTIAL_OR_BACKSTOP",
         };
       }
-    } else if (cfg.pendleMarket && oc.oracleLive && oc.oraclePriceRaw && largestBorrowUsd > 100) {
-      // Pure on-chain PendleRouterStatic AMM liquidation proof + entry/exit impact curves (zero hidden limit orders!)
-      try {
-        const spotExitRate = await getPendleSpotExitRate(rpc, cfg, blockTag);
-        maxSingleTxClearUsd = await findMaxPtLiquidationUsd(rpc, cfg, oc.oraclePriceRaw, blockTag, spotExitRate);
-        const [ptOpt, ptEntry, ptQuote] = await Promise.all([
-          findOptimalPtLiquidationChunk(rpc, cfg, oc.oraclePriceRaw, maxSingleTxClearUsd, blockTag, spotExitRate),
-          collectPendleEntryQuotes(rpc, cfg, sharePriceUsd, blockTag),
-          quotePtEndToEnd(rpc, cfg, calcSeizedBaseUnits(largestBorrowUsd, oc.oraclePriceRaw, cfg.lltv), blockTag, spotExitRate),
-        ]);
-        optimalProfitChunkUsd = ptOpt.optimalChunkUsd;
-        optimalChunkProfitUsd = ptOpt.maxProfitUsd;
-        pendleImpactQuotes = ptOpt.pendleImpactQuotes.length > 0 ? ptOpt.pendleImpactQuotes : null;
-        pendleEntryQuotes = ptEntry.length > 0 ? ptEntry : null;
-        const seizedPt = calcSeizedBaseUnits(largestBorrowUsd, oc.oraclePriceRaw, cfg.lltv);
-        const profitUsd = ptQuote.ok ? ptQuote.loanOutUsd - largestBorrowUsd : -largestBorrowUsd;
-        const netMarginBps = ptQuote.ok ? (profitUsd / largestBorrowUsd) * 10000 : -10000;
-        const clearablePct = Math.min(100, (maxSingleTxClearUsd / largestBorrowUsd) * 100);
-        const chunks = maxSingleTxClearUsd > 0 ? Math.max(1, Math.ceil(largestBorrowUsd / maxSingleTxClearUsd)) : null;
+    } else if (cfg.pendleMarket) {
+      // Always collect Pendle AMM entry quotes (PendleRouterStatic stays live even during STRCon FeedDeviation freezes)
+      const ptEntryPromise = collectPendleEntryQuotes(rpc, cfg, sharePriceUsd, blockTag).catch(() => []);
+      if (oc.oracleLive && oc.oraclePriceRaw && largestBorrowUsd > 100) {
+        // Pure on-chain PendleRouterStatic AMM liquidation proof + entry/exit impact curves (zero hidden limit orders!)
+        try {
+          const spotExitRate = await getPendleSpotExitRate(rpc, cfg, blockTag);
+          maxSingleTxClearUsd = await findMaxPtLiquidationUsd(rpc, cfg, oc.oraclePriceRaw, blockTag, spotExitRate);
+          const spotPtUsd = cfg.collateralKind === "PT-sUSDat" ? ptSusPendleTwapUsd : null;
+          const [ptOpt, ptEntry, ptQuote] = await Promise.all([
+            findOptimalPtLiquidationChunk(rpc, cfg, oc.oraclePriceRaw, maxSingleTxClearUsd, blockTag, spotExitRate, spotPtUsd),
+            ptEntryPromise,
+            quotePtEndToEnd(rpc, cfg, calcSeizedBaseUnits(largestBorrowUsd, oc.oraclePriceRaw, cfg.lltv), blockTag, spotExitRate),
+          ]);
+          optimalProfitChunkUsd = ptOpt.optimalChunkUsd;
+          optimalChunkProfitUsd = ptOpt.maxProfitUsd;
+          pendleImpactQuotes = ptOpt.pendleImpactQuotes.length > 0 ? ptOpt.pendleImpactQuotes : null;
+          pendleEntryQuotes = ptEntry.length > 0 ? ptEntry : null;
+          const seizedPt = calcSeizedBaseUnits(largestBorrowUsd, oc.oraclePriceRaw, cfg.lltv);
+          const profitUsd = ptQuote.ok ? ptQuote.loanOutUsd - largestBorrowUsd : -largestBorrowUsd;
+          const netMarginBps = ptQuote.ok ? (profitUsd / largestBorrowUsd) * 10000 : -10000;
+          const clearablePct = Math.min(100, (maxSingleTxClearUsd / largestBorrowUsd) * 100);
+          const chunks = maxSingleTxClearUsd > 0 ? Math.max(1, Math.ceil(largestBorrowUsd / maxSingleTxClearUsd)) : null;
 
-        liquidationCheck = {
-          route:
-            cfg.collateralKind === "PT-sUSDat"
-              ? "Pendle AMM (RouterStatic) -> sUSDat -> Curve USDC"
-              : `Pendle AMM (RouterStatic) -> USDat -> Curve USDC${cfg.loanSymbol === "USDT" ? " -> 3pool USDT" : ""}`,
-          largestBorrowerDebtUsd: Number(largestBorrowUsd.toFixed(2)),
-          seizedShares: Number(toFloat(seizedPt, 6).toFixed(2)),
-          pendleImpactBps: ptQuote.pendleImpactBps,
-          ammCapHitOnFullWhale: !ptQuote.ok,
-          ammError: ptQuote.error,
-          expectedLoanOutUsd: ptQuote.ok ? ptQuote.loanOutUsd : null,
-          netLiquidatorProfitUsd: ptQuote.ok ? Number(profitUsd.toFixed(2)) : null,
-          netLiquidatorMarginBps: ptQuote.ok ? Number(netMarginBps.toFixed(1)) : null,
-          clearablePctOfLargest: Number(clearablePct.toFixed(1)),
-          estimatedChunks: chunks,
-          status: ptQuote.ok && netMarginBps >= 25 ? "CLEARS_PROFITABLY" : "PARTIAL_OR_BACKSTOP",
-        };
-      } catch {
-        liquidationCheck = null;
+          liquidationCheck = {
+            route:
+              cfg.collateralKind === "PT-sUSDat"
+                ? "Pendle AMM (RouterStatic) -> sUSDat -> Curve USDC"
+                : `Pendle AMM (RouterStatic) -> USDat -> Curve USDC${cfg.loanSymbol === "USDT" ? " -> 3pool USDT" : ""}`,
+            largestBorrowerDebtUsd: Number(largestBorrowUsd.toFixed(2)),
+            seizedShares: Number(toFloat(seizedPt, 6).toFixed(2)),
+            pendleImpactBps: ptQuote.pendleImpactBps,
+            ammCapHitOnFullWhale: !ptQuote.ok,
+            ammError: ptQuote.error,
+            expectedLoanOutUsd: ptQuote.ok ? ptQuote.loanOutUsd : null,
+            netLiquidatorProfitUsd: ptQuote.ok ? Number(profitUsd.toFixed(2)) : null,
+            netLiquidatorMarginBps: ptQuote.ok ? Number(netMarginBps.toFixed(1)) : null,
+            clearablePctOfLargest: Number(clearablePct.toFixed(1)),
+            estimatedChunks: chunks,
+            status: ptQuote.ok && netMarginBps >= 25 ? "CLEARS_PROFITABLY" : "PARTIAL_OR_BACKSTOP",
+          };
+        } catch {
+          const ptEntry = await ptEntryPromise;
+          pendleEntryQuotes = ptEntry.length > 0 ? ptEntry : null;
+          liquidationCheck = null;
+        }
+      } else {
+        const ptEntry = await ptEntryPromise;
+        pendleEntryQuotes = ptEntry.length > 0 ? ptEntry : null;
+        if (!oc.oracleLive) {
+          liquidationCheck = {
+            route: "ORACLE_FROZEN",
+            status: "ORACLE_FROZEN",
+          };
+        }
       }
     }
 

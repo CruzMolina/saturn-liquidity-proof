@@ -259,9 +259,9 @@
         <div class="kpi-sub" id="kpi-usd-borrow-sub">1-tx Curve ceiling &amp; PYUSDx backing</div>
       </div>
       <div class="card">
-        <div class="kpi-label" id="kpi-spread-label">Deployable Pre-Kink Cap</div>
+        <div class="kpi-label" id="kpi-spread-label">STRC -9.1% Gap Stress</div>
         <div class="kpi-val" id="kpi-spread" style="color: var(--amber);">—</div>
-        <div class="kpi-sub" id="kpi-spread-sub">Pre-kink Morpho headroom &amp; PT carry</div>
+        <div class="kpi-sub" id="kpi-spread-sub">Correlated &lt;1.10 HF debt vs 1-tx clear</div>
       </div>
     </div>
 
@@ -539,13 +539,13 @@
     <details class="section card" style="padding:14px 18px;">
       <summary style="cursor:pointer; list-style:none; display:flex; flex-wrap:wrap; justify-content:space-between; align-items:center; gap:10px;">
         <div>
-          <strong style="font-size:13px;">Engineering R&amp;D Reference Contracts (Undeployed · Unaudited · 63/63 Live Mainnet Fork-Tested)</strong>
+          <strong style="font-size:13px;">Engineering R&amp;D Reference Contracts (Undeployed · Unaudited · 64/64 Live Mainnet Fork-Tested)</strong>
           <div style="font-size:11.5px; color:var(--muted); margin-top:2px;">Open-source Solidity reference architectures verified in Foundry fork CI; click to view source links (not live deployed TVL).</div>
         </div>
-        <span class="badge neutral">R&amp;D Reference · 63/63 Fork Proofs ▾</span>
+        <span class="badge neutral">R&amp;D Reference · 64/64 Fork Proofs ▾</span>
       </summary>
       <div style="display:flex; gap:8px; flex-wrap:wrap; margin-top:12px; padding-top:10px; border-top:1px solid var(--border);">
-        <a class="badge neutral" href="https://github.com/CruzMolina/saturn-liquidity-proof/blob/main/contracts/src/SaturnMorphoLiquidator.sol" target="_blank" rel="noopener noreferrer">SaturnMorphoLiquidator.sol (17/17 Fork) ↗</a>
+        <a class="badge neutral" href="https://github.com/CruzMolina/saturn-liquidity-proof/blob/main/contracts/src/SaturnMorphoLiquidator.sol" target="_blank" rel="noopener noreferrer">SaturnMorphoLiquidator.sol (18/18 Fork) ↗</a>
         <a class="badge neutral" href="https://github.com/CruzMolina/saturn-liquidity-proof/blob/main/contracts/src/SaturnBackstopVault.sol" target="_blank" rel="noopener noreferrer">SaturnBackstopVault.sol (46/46 Fork) ↗</a>
         <a class="badge neutral" href="https://github.com/CruzMolina/saturn-liquidity-proof/blob/main/bot/monitor.mjs" target="_blank" rel="noopener noreferrer">Read-Only Morpho Monitor (bot/monitor.mjs) ↗</a>
       </div>
@@ -696,9 +696,10 @@
       document.getElementById("kpi-tvl").textContent = fmtUsd(vault.totalAssetsUsd);
       const navVal = vault.sharePriceUsd ?? pools.curveSusdatUsdc?.navUsedUsd;
       const navSrc = pools.curveSusdatUsdc?.navSource;
+      const strcRefTag = oracle.primaryPriceUsd ? ` · STRCon $${oracle.primaryPriceUsd.toFixed(2)} vs $100 par` : "";
       document.getElementById("kpi-nav").textContent =
         navVal !== null && navVal !== undefined
-          ? `Share NAV: $${navVal.toFixed(4)}${navSrc && navSrc !== "vault-onchain" ? ` (${navSrc})` : ""}`
+          ? `Share NAV: $${navVal.toFixed(4)}${navSrc && navSrc !== "vault-onchain" ? ` (${navSrc})` : strcRefTag}`
           : "Share NAV: —";
 
       document.getElementById("kpi-netcash").textContent = fmtUsd(vault.netUnencumberedUsdatUsd);
@@ -953,12 +954,18 @@
       const stressDivider = isOracleFrozen ? "rgba(244,63,94,0.28)" : "rgba(99,102,241,0.2)";
       const stressColor = (amt) =>
         amt > stressThresholdUsd ? "var(--red)" : amt > 0 ? "var(--amber)" : "var(--green)";
+      const strcWeightPct = vault.strconPct != null ? `${vault.strconPct}%` : "~93%";
+      const minCreditHf = Math.min(...susCreditForStress.map((m) => m.minHealthFactor ?? 999));
+      const minDropTag =
+        minCreditHf > 1.0 && minCreditHf < 1.2
+          ? ` · tightest cliff -${((1 - 1 / minCreditHf) * 100).toFixed(1)}% (HF ${minCreditHf.toFixed(3)})`
+          : "";
       const stressLine =
         `<div style="margin-top:6px;padding-top:6px;border-top:1px solid ${stressDivider};font-size:11.5px;color:var(--muted);">` +
-        `<strong style="color:var(--text);">Correlated STRC Gap Stress (All 3 sUSDat/PT-sUSDat Markets vs ${fmtUsd(stressThresholdUsd)} Max 1-Tx Clear / ${fmtUsd(sharedSusUsdc)} Curve USDC):</strong> ` +
+        `<strong style="color:var(--text);">Correlated STRC Gap Stress (All 3 sUSDat/PT-sUSDat Markets · ${strcWeightPct} STRC weight vs ${fmtUsd(stressThresholdUsd)} Pristine 1-Tx Clear / ${fmtUsd(sharedSusUsdc)} Curve USDC):</strong> ` +
         `-4.8% gap (&lt;1.05 HF): <strong style="color:${stressColor(corrLt105)};">${fmtUsd(corrLt105)}</strong> · ` +
         `-9.1% gap (&lt;1.10 HF): <strong style="color:${stressColor(corrLt110)};">${fmtUsd(corrLt110)}</strong> · ` +
-        `-16.7% gap (&lt;1.20 HF): <strong style="color:${stressColor(corrLt120)};">${fmtUsd(corrLt120)}</strong></div>`;
+        `-16.7% gap (&lt;1.20 HF): <strong style="color:${stressColor(corrLt120)};">${fmtUsd(corrLt120)}</strong>${minDropTag} <span style="color:var(--dim);">(pre-open freeze arbs reduce Curve USDC before Morpho liquidations resume)</span></div>`;
 
       if (isOracleFrozen) {
         calloutEl.style.borderColor = "rgba(244, 63, 94, 0.5)";
@@ -1012,10 +1019,14 @@
       document.getElementById("note-oracle-body").innerHTML =
         `Both <code>sUSDat/USDC</code> (<a href="https://etherscan.io/address/0x5228F1C53475EC7a7Be9099B5bC549268016461d" target="_blank" rel="noopener noreferrer"><code>0x5228F1…</code></a>) and <code>PT-sUSDat/USDC</code> (<a href="https://etherscan.io/address/0xf8D5E47A54DA277F3D6b8946D8D87969469CDC4D" target="_blank" rel="noopener noreferrer"><code>0xf8D5E4…</code></a>) multiply spot/TWAP value by <a href="https://etherscan.io/address/0x8Ec1C3481eD7D02c7d1b3B4ab7793588AAcCf56A" target="_blank" rel="noopener noreferrer"><code>ConstantOracle 0.945</code></a> (explicit -${discText} curator haircut), whereas <code>sUSDat/USDT</code> marks at live NAV (no haircut, 86% LLTV).${pyIdxText}`;
 
-      const modeDesc =
-        vault.marketMode === "Elevated"
-          ? "Elevated (post-Nasdaq close / off-hours: 25/50 bps fees)"
-          : "Normal (US market hours: 0/10 bps fees)";
+      const feePair = `${vault.depositFeeBps ?? 0}/${vault.redemptionFeeBps ?? 10} bps fees`;
+      const modeMap = {
+        Normal: `Normal (US market hours: ${feePair})`,
+        Elevated: `Elevated (post-Nasdaq close / off-hours: ${feePair})`,
+        Restricted: `Restricted (elevated guardrails active: ${feePair})`,
+        Emergency: `Emergency (circuit-breaker active: ${feePair})`,
+      };
+      const modeDesc = modeMap[vault.marketMode] || `${vault.marketMode || "Unknown"} (${feePair})`;
       const qa = vault.queueAudit;
       if (qa) {
         const ageNote =
@@ -1056,12 +1067,14 @@
       const isPrimLagging = !isPrimStale && pct >= 70 && oracle.primaryAgeSec >= 21600;
       const primAgeColor = isPrimStale || isPrimLagging ? "var(--amber)" : "var(--muted)";
       const primAgeTag = isPrimStale ? " stale" : isPrimLagging ? " lagging" : "";
+      const primPxStr = oracle.primaryPriceUsd != null ? `$${oracle.primaryPriceUsd.toFixed(4)}` : "—";
       document.getElementById("kv-primary").innerHTML =
-        `<a href="https://etherscan.io/address/${oracle.primaryFeed}" target="_blank" rel="noopener noreferrer" style="color:var(--text);">$${oracle.primaryPriceUsd.toFixed(4)}</a> <span style="color:${primAgeColor};font-size:12px;">(${fmtAge(oracle.primaryAgeSec)}${primAgeTag})</span>`;
+        `<a href="https://etherscan.io/address/${oracle.primaryFeed}" target="_blank" rel="noopener noreferrer" style="color:var(--text);">${primPxStr}</a> <span style="color:${primAgeColor};font-size:12px;">(${fmtAge(oracle.primaryAgeSec)}${primAgeTag})</span>`;
       const isRefStale = oracle.referenceAgeSec >= staleWarnSec;
       const refAgeColor = isRefStale ? "var(--amber)" : "var(--muted)";
+      const refPxStr = oracle.referencePriceUsd != null ? `$${oracle.referencePriceUsd.toFixed(4)}` : "—";
       document.getElementById("kv-reference").innerHTML =
-        `<a href="https://etherscan.io/address/${oracle.referenceFeed}" target="_blank" rel="noopener noreferrer" style="color:var(--text);">$${oracle.referencePriceUsd.toFixed(4)}</a> <span style="color:${refAgeColor};font-size:12px;">(${fmtAge(oracle.referenceAgeSec)}${isRefStale ? " stale" : ""})</span>`;
+        `<a href="https://etherscan.io/address/${oracle.referenceFeed}" target="_blank" rel="noopener noreferrer" style="color:var(--text);">${refPxStr}</a> <span style="color:${refAgeColor};font-size:12px;">(${fmtAge(oracle.referenceAgeSec)}${isRefStale ? " stale" : ""})</span>`;
       document.getElementById("kv-staleness").textContent =
         `${Math.round(oracle.maxApiStalenessSec / 3600)}h max age · Mode: ${vault.marketMode}`;
       document.getElementById("kv-fees").textContent =
@@ -1115,8 +1128,30 @@
           missedSlots > 0
             ? ` · <span style="color:var(--muted);">${missedSlots} missed 6h slot${missedSlots === 1 ? "" : "s"}</span>`
             : "";
+        let borrowDeltaTag = "";
+        const curBorrow = HISTORY[HISTORY.length - 1]?.totalBorrowUsd;
+        if (curBorrow != null && Number.isFinite(t1)) {
+          const target24 = t1 - 24 * 3600000;
+          let ref24 = null;
+          let bestDist = Infinity;
+          for (const h of HISTORY) {
+            const ms = Date.parse(h.ts);
+            if (!Number.isFinite(ms) || h.totalBorrowUsd == null) continue;
+            const age = t1 - ms;
+            if (age >= 12 * 3600000 && age <= 30 * 3600000) {
+              const dist = Math.abs(ms - target24);
+              if (dist < bestDist) { bestDist = dist; ref24 = h; }
+            }
+          }
+          if (ref24?.totalBorrowUsd != null) {
+            const d = curBorrow - ref24.totalBorrowUsd;
+            if (Math.abs(d) >= 50000) {
+              borrowDeltaTag = ` · 24h borrow ${d >= 0 ? "+" : "-"}${fmtUsd(Math.abs(d))}`;
+            }
+          }
+        }
         histSumEl.innerHTML =
-          `${histPrefix} (<span style="color:var(--text);">${spanLabel}</span>${spanHrs < 168 ? ", building 30d log" : ""}): <strong style="color:${freezeCount === 0 ? "var(--green)" : "var(--amber)"};">${okCount}/${HISTORY.length} logged OK</strong> · ${freezeCount} freeze${freezeCount === 1 ? "" : "s"}${missedTag} · peak ${maxDev.toFixed(1)} bp`;
+          `${histPrefix} (<span style="color:var(--text);">${spanLabel}</span>${spanHrs < 168 ? ", building 30d log" : ""}): <strong style="color:${freezeCount === 0 ? "var(--green)" : "var(--amber)"};">${okCount}/${HISTORY.length} logged OK</strong> · ${freezeCount} freeze${freezeCount === 1 ? "" : "s"}${missedTag} · peak ${maxDev.toFixed(1)} bp${borrowDeltaTag}`;
         histTicksEl.innerHTML = slotHtml.join("");
         const histTbody = document.getElementById("hist-tbody");
         if (histTbody) {
@@ -1282,7 +1317,7 @@
       renderSim();
     }
 
-    function updateSimEntryBtn() {
+    function updateSimEntryBtn(liveBuyBps = null) {
       const btn = document.getElementById("sim-entry-toggle");
       if (!btn || !SNAP) return;
       const mid = document.getElementById("sim-market")?.value;
@@ -1301,13 +1336,17 @@
           : `Entry: Hold ${underLbl} (PT only)`;
         return;
       }
-      const spotDisc = Math.round(SNAP.pools.curveSusdatUsdc?.spotDiscountBps || 0);
+      const buyVal =
+        liveBuyBps !== null && Number.isFinite(liveBuyBps)
+          ? Math.round(liveBuyBps)
+          : Math.round(SNAP.pools.curveSusdatUsdc?.buyQuotes?.[0]?.slippageBps ?? 0);
+      const buyTag = `${buyVal > 0 ? "+" : ""}${buyVal}bp`;
       btn.classList.toggle("active", SIM_SUSDAT_ENTRY === "curve_spot");
-      btn.title = "Toggle sUSDat acquisition route: Primary Mint @ NAV vs Live Buy-Side Curve Spot";
+      btn.title = "Toggle sUSDat acquisition route: Non-KYB Primary Mint (USDC→USDat Curve + deposit fee) vs Direct Buy-Side Curve USDC→sUSDat";
       btn.textContent =
         SIM_SUSDAT_ENTRY === "curve_spot"
-          ? `Entry: Curve Spot (${spotDisc > 0 ? "-" + spotDisc + "bp" : "mkt"})`
-          : "Entry: Primary Mint";
+          ? `Entry: Curve Buy (${buyTag})`
+          : "Entry: Primary Mint (+USDat leg)";
     }
 
     function setSimExitMode(mode) {
@@ -1484,7 +1523,7 @@
       const spotDiscNote = spotDiscVal !== null && spotDiscVal !== undefined && spotDiscVal > 20
         ? ` · Curve spot trades ~${Math.round(spotDiscVal)}bp below NAV`
         : "";
-      let yieldHint = `Editable assumption (defaults to live PT-sUSDat implied APY; variable STRC yield not guaranteed${spotDiscNote})`;
+      let yieldHint = `Editable USD yield assumption (seeded from share-denominated PT-sUSDat implied APY; actual sUSDat USD return varies with STRC dividends & MTM price${spotDiscNote})`;
       if (m.collateralKind === "PT-sUSDat" && pSus) {
         defYield = pSus.impliedApyPct;
         yieldHint = `Live Pendle PT-sUSDat implied APY (fixed in sUSDat shares to ${m.ptExpiry?.slice(0, 10) || "expiry"}; STRC MTM risk applies; Start USDC includes live USDC→sUSDat leg, toggle above if already holding sUSDat)`;
@@ -1655,6 +1694,7 @@
         usdatBuyQuotes && usdatBuyQuotes.length > 0
           ? interpolateSlippageBps(usdatBuyQuotes, totalCollat)
           : 0;
+      const mintWithUsdatBps = (SNAP.vault.depositFeeBps ?? 0) + usdatBuySlipBps;
       const ptSwapEntryBps =
         m.collateralKind.startsWith("PT")
           ? (m.pendleEntryQuotes && m.pendleEntryQuotes.length > 0
@@ -1664,15 +1704,21 @@
       const ptUnderlyingAcqBps =
         m.collateralKind.startsWith("PT") && SIM_PT_START_USDC
           ? m.collateralKind === "PT-sUSDat"
-            ? Math.min(SNAP.vault.depositFeeBps ?? 0, curveBuySlipBps)
+            ? Math.min(mintWithUsdatBps, curveBuySlipBps)
             : usdatBuySlipBps
           : 0;
       const entryFrictionBps =
         m.collateralKind === "sUSDat"
           ? SIM_SUSDAT_ENTRY === "curve_spot"
             ? curveBuySlipBps
-            : (SNAP.vault.depositFeeBps ?? 0)
+            : mintWithUsdatBps
           : ptSwapEntryBps + ptUnderlyingAcqBps;
+      if (m.collateralKind === "sUSDat") updateSimEntryBtn(curveBuySlipBps);
+      const usesCurveUsdatEntry =
+        (m.collateralKind === "sUSDat" && SIM_SUSDAT_ENTRY === "mint") ||
+        (m.collateralKind === "PT-USDat" && SIM_PT_START_USDC) ||
+        (m.collateralKind === "PT-sUSDat" && SIM_PT_START_USDC && mintWithUsdatBps <= curveBuySlipBps);
+      const exceedsCurveUsdatEntry = usesCurveUsdatEntry && totalCollat > (SNAP.pools.curveUsdatUsdc?.usdatBalance || 0);
       const roundTripBps = Math.max(0, entryFrictionBps + exitSlipBps);
 
       const netApy = yApy * lev - postBorrowApy * (lev - 1);
@@ -1709,6 +1755,9 @@
       }
       if (isQueueExit && isSusUnderlying && lev > 1) {
         warnings.push(`ASYNC QUEUE LEVERAGE NOTE: Unwinding a ${lev.toFixed(1)}x leveraged ${m.collateralKind} loop via WithdrawalQueueERC721 requires fronting external USDC to repay Morpho debt first (or incurring Morpho borrow carry while waiting for queue settlement).`);
+      }
+      if (exceedsCurveUsdatEntry) {
+        warnings.push(`EXCEEDS CURVE USDAT ENTRY INVENTORY: ${fmtUsd(totalCollat)} exceeds ${fmtUsd(SNAP.pools.curveUsdatUsdc.usdatBalance)} live USDat in Curve USDat/USDC (non-KYB USDC→USDat acquisition is capped by pool USDat inventory).`);
       }
       if (exceedsCurveUsdc) {
         const poolLabel = isQueueCurve || !isSusUnderlying ? "USDat/USDC" : "sUSDat/USDC";
@@ -1761,8 +1810,8 @@
       document.getElementById("sim-cushion").style.color = underwaterOnEntry ? "var(--red)" : "var(--text)";
 
       const beEl = document.getElementById("sim-breakeven");
-      const beBlocked = exceedsCurveUsdc || exceedsQuotedPendleEntry || exceedsQuotedPendle;
-      beEl.textContent = exceedsCurveUsdc
+      const beBlocked = exceedsCurveUsdc || exceedsCurveUsdatEntry || exceedsQuotedPendleEntry || exceedsQuotedPendle;
+      beEl.textContent = exceedsCurveUsdc || exceedsCurveUsdatEntry
         ? "> Pool"
         : exceedsQuotedPendleEntry || exceedsQuotedPendle
           ? "> AMM Cap"
@@ -1771,32 +1820,46 @@
             : "Never";
       beEl.style.color = beBlocked || pastExpiry || !Number.isFinite(breakevenDays) ? "var(--red)" : "var(--text)";
       const qFeeBps = SNAP.vault.redemptionFeeBps ?? 10;
-      const qFeeTag = SNAP.vault.marketMode === "Elevated" ? `${qFeeBps}bp off-hrs (10bp mkt)` : `${qFeeBps}bp queue`;
+      const qFeeTag =
+        SNAP.vault.marketMode === "Elevated"
+          ? `${qFeeBps}bp off-hrs (10bp mkt)`
+          : SNAP.vault.marketMode && SNAP.vault.marketMode !== "Normal"
+            ? `${qFeeBps}bp ${SNAP.vault.marketMode.toLowerCase()} queue`
+            : `${qFeeBps}bp queue`;
       let entryLegTag = "";
       if (m.collateralKind.startsWith("PT")) {
+        const ptAcqRnd = Math.round(ptUnderlyingAcqBps);
         const ptAcqTag =
-          SIM_PT_START_USDC && Math.abs(ptUnderlyingAcqBps) > 0.4
-            ? `${Math.round(ptUnderlyingAcqBps)}bp ${m.collateralKind === "PT-sUSDat" ? "USDC→sUSDat" : "USDC→USDat"} + `
+          SIM_PT_START_USDC && ptAcqRnd !== 0
+            ? `${ptAcqRnd}bp ${m.collateralKind === "PT-sUSDat" ? "USDC→sUSDat" : "USDC→USDat"} + `
             : "";
         entryLegTag = `${ptAcqTag}${Math.round(ptSwapEntryBps)}bp Pendle entry + `;
-      } else if (entryFrictionBps > 0.4) {
-        entryLegTag = `${Math.round(entryFrictionBps)}bp ${SIM_SUSDAT_ENTRY === "curve_spot" ? "Curve spot" : "deposit"} + `;
-      } else if (entryFrictionBps < -0.4) {
-        entryLegTag = `${Math.round(entryFrictionBps)}bp Curve spot + `;
+      } else if (SIM_SUSDAT_ENTRY === "curve_spot") {
+        const cBuyRnd = Math.round(entryFrictionBps);
+        entryLegTag = cBuyRnd !== 0 ? `${cBuyRnd}bp Curve buy + ` : "";
+      } else {
+        const depBps = SNAP.vault.depositFeeBps ?? 0;
+        const uBuyRnd = Math.round(usdatBuySlipBps);
+        const uBuyTag = uBuyRnd !== 0 ? `${uBuyRnd}bp USDC→USDat + ` : "";
+        const dTag = depBps > 0 ? `${Math.round(depBps)}bp deposit + ` : "";
+        entryLegTag = `${uBuyTag}${dTag}`;
       }
       const exitLegBase = isQueueExit
         ? `${isSusUnderlying ? qFeeTag + " + " : ""}${Math.round(usdatToUsdcExitBps)}bp ${isQueueKyb ? "KYB solver" : "Curve USDat→USDC"}`
         : pendleExitBps > 0
           ? `${Math.round(pendleExitBps)}bp Pendle exit + ${Math.round(curveInstantSlipBps)}bp Curve`
           : `${Math.round(curveInstantSlipBps)}bp live Curve`;
-      const exitLegTag = `${exitLegBase}${usdtHopBps > 0.4 ? ` + ${Math.round(usdtHopBps)}bp 3pool` : ""}`;
+      const hopRnd = Math.round(usdtHopBps);
+      const exitLegTag = `${exitLegBase}${hopRnd !== 0 ? ` + ${hopRnd}bp 3pool` : ""}`;
       document.getElementById("sim-fee-note").textContent = exceedsCurveUsdc
         ? `Exceeds ${fmtUsd(exitCurvePool.usdcBalance)} Curve USDC depth`
-        : exceedsQuotedPendleEntry
-          ? `Exceeds ${fmtUsd(maxQuotedPendleEntryUsd)} live Pendle AMM entry quote`
-          : exceedsQuotedPendle
-            ? `Exceeds ${fmtUsd(maxQuotedPendleUsd)} live Pendle AMM exit quote`
-            : `${Math.round(roundTripBps)}bp (${entryLegTag}${exitLegTag})${m.daysToExpiry !== null ? ` · Exp ${m.daysToExpiry}d` : ""}`;
+        : exceedsCurveUsdatEntry
+          ? `Exceeds ${fmtUsd(SNAP.pools.curveUsdatUsdc.usdatBalance)} Curve USDat entry inventory`
+          : exceedsQuotedPendleEntry
+            ? `Exceeds ${fmtUsd(maxQuotedPendleEntryUsd)} live Pendle AMM entry quote`
+            : exceedsQuotedPendle
+              ? `Exceeds ${fmtUsd(maxQuotedPendleUsd)} live Pendle AMM exit quote`
+              : `${Math.round(roundTripBps)}bp (${entryLegTag}${exitLegTag})${m.daysToExpiry !== null ? ` · Exp ${m.daysToExpiry}d` : ""}`;
     }
 
     loadSnapshot();

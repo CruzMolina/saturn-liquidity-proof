@@ -620,6 +620,35 @@ contract SaturnLiquidatorForkTest {
         );
     }
 
+    // ---- 18. Round-14 SML-L2: Severe bad-debt dust in repaidShares mode reverts NothingToLiquidate instead of zeroing slippage floors ----
+    function testRepaidSharesBadDebtDustScaleZeroRevertsNothingToLiquidate() external {
+        (uint128 borrowShares,) = _createLiquidatablePosition(MARKET_SUSDAT_USDC, 40_000e6);
+        // Simulate extreme bad-debt residual collateral (1 wei sUSDat vs $40k debt -> scaleNum truncates to 0)
+        VM.mockCall(
+            MORPHO,
+            abi.encodeCall(IMorpho.position, (MARKET_SUSDAT_USDC, BORROWER)),
+            abi.encode(uint256(0), borrowShares, uint128(1))
+        );
+        VM.expectRevert(SaturnMorphoLiquidator.NothingToLiquidate.selector);
+        liquidator.liquidate(
+            SaturnMorphoLiquidator.LiquidationParams({
+                marketId: MARKET_SUSDAT_USDC,
+                borrower: BORROWER,
+                pendleMarket: address(0),
+                seizedAssets: 0,
+                repaidShares: borrowShares,
+                minUnderlyingOut: 0,
+                minUsdcOut: 39_000e6,
+                minLoanOut: 39_000e6,
+                minProfit: 0,
+                coinbasePaymentWei: 0,
+                maxUsdcForCoinbase: 0,
+                maxBlock: block.number,
+                recipient: SEARCHER
+            })
+        );
+    }
+
     function testDirectEthTransferReverts() external {
         (bool ok, bytes memory ret) = address(liquidator).call{value: 1 wei}("");
         require(

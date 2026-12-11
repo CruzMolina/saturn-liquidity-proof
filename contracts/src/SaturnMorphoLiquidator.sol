@@ -472,16 +472,27 @@ contract SaturnMorphoLiquidator {
             uint256 maxSeizable = oraclePx != 0 ? (((maxDebtAssets * lif) / 1e18) * 1e36) / oraclePx : clampedSeized;
             if (maxSeizable == 0) revert NothingToLiquidate();
             if (clampedSeized > maxSeizable && maxSeizable < liveCollateral) {
-                clampedSeized = 0;
-                clampedRepaid = liveBorrowShares;
+                // Match Morpho Blue's repaidShares->toAssetsUp rounding so switching to repaidShares never underflows collateral
+                uint256 maxDebtUp =
+                    ((uint256(liveBorrowShares) * (uint256(totBorrowAssets) + 1)) + shareDenom - 1) / shareDenom;
+                uint256 maxSeizableUp =
+                    oraclePx != 0 ? (((maxDebtUp * lif) / 1e18) * 1e36) / oraclePx : clampedSeized;
+                if (maxSeizableUp <= liveCollateral) {
+                    clampedSeized = 0;
+                    clampedRepaid = liveBorrowShares;
+                } else {
+                    clampedSeized = maxSeizable;
+                }
                 scaleNum = maxSeizable;
             }
         } else if (clampedRepaid != 0 && oraclePx != 0) {
-            // SML-L2: Symmetric collateral-constrained clamping for bad-debt / collateral-front-run positions
-            uint256 estDebtAssets = (clampedRepaid * (uint256(totBorrowAssets) + 1)) / shareDenom;
+            // SML-L1/L2: Match Morpho Blue's toAssetsUp rounding & guard against scaleNum == 0 dust zeroing slippage floors
+            uint256 estDebtAssets =
+                ((clampedRepaid * (uint256(totBorrowAssets) + 1)) + shareDenom - 1) / shareDenom;
             uint256 estSeized = (((estDebtAssets * lif) / 1e18) * 1e36) / oraclePx;
             if (estSeized > liveCollateral) {
                 scaleNum = (clampedRepaid * liveCollateral) / estSeized;
+                if (scaleNum == 0) revert NothingToLiquidate();
                 clampedSeized = liveCollateral;
                 clampedRepaid = 0;
             }

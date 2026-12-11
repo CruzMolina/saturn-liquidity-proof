@@ -147,7 +147,9 @@ function accrueBorrowAssets({ totalSupplyAssets, totalBorrowAssets, lastUpdate, 
   });
   if (!Number.isFinite(avgBorrowRatePerSec) || avgBorrowRatePerSec <= 0) return totalBorrowAssets;
   const growthFactor = Math.exp(avgBorrowRatePerSec * elapsed);
-  const accrued = BigInt(Math.ceil(Number(totalBorrowAssets) * growthFactor));
+  const growthScale = 1_000_000_000_000n;
+  const growthScaled = BigInt(Math.ceil(growthFactor * 1e12));
+  const accrued = (totalBorrowAssets * growthScaled + growthScale - 1n) / growthScale;
   return accrued > totalBorrowAssets ? accrued : totalBorrowAssets;
 }
 
