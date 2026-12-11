@@ -1521,12 +1521,12 @@
       document.getElementById("sim-yield").value = defYield.toFixed(2);
       document.getElementById("sim-yield-hint").textContent = yieldHint;
 
-      // Auto-size default equity to a realistic institutional clip ($25k–$50k when pre-kink allows)
+      // Auto-size default equity to a realistic clip ($5k-$50k within pre-kink headroom)
       const preKinkBorrow = Math.max(0, (m.supplyUsd || 0) * 0.9 - (m.borrowUsd || 0));
       const levNow = Number(document.getElementById("sim-lev").value) || 3;
       if (levNow > 1) {
         const fitEquity = Math.floor(((preKinkBorrow * 0.8) / (levNow - 1)) / 1000) * 1000;
-        let clampedDefault = Math.max(25000, Math.min(50000, fitEquity || 25000));
+        let clampedDefault = Math.max(5000, Math.min(50000, fitEquity || 10000));
         if (m.daysToExpiry !== null && m.collateralKind === "PT-USDat") {
           const borrowApy = m.borrowApyPct ?? 6.0;
           const netApyEst = defYield * levNow - borrowApy * (levNow - 1);

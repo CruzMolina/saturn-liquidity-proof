@@ -20,10 +20,10 @@ export function computeAdaptiveCurveIrm({ util, elapsed, rateAtTargetPerSec }) {
   const err = u > 0.9 ? (u - 0.9) / 0.1 : (u - 0.9) / 0.9;
   const coeff = u > 0.9 ? 3.0 : 0.75;
   const curveMult = 1 + coeff * err;
-  const startRate = Math.max(MORPHO_MIN_RATE_AT_TARGET, Math.min(MORPHO_MAX_RATE_AT_TARGET, rateAtTargetPerSec));
-  if (!Number.isFinite(startRate) || startRate <= 0) {
+  if (!Number.isFinite(rateAtTargetPerSec) || rateAtTargetPerSec <= 0) {
     return { avgBorrowRatePerSec: 0, endRateAtTargetPerSec: 0, endBorrowRatePerSec: 0 };
   }
+  const startRate = Math.max(MORPHO_MIN_RATE_AT_TARGET, Math.min(MORPHO_MAX_RATE_AT_TARGET, rateAtTargetPerSec));
   const dt = Math.max(0, elapsed || 0);
   if (dt === 0 || err === 0) {
     const r = startRate * curveMult;
