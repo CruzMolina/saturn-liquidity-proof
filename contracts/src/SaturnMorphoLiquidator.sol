@@ -412,6 +412,15 @@ contract SaturnMorphoLiquidator {
         uint256 scaleDen,
         uint256 startingLoanBal
     ) internal view returns (bytes memory) {
+        uint256 effMinLoanOut = params.minLoanOut;
+        if (scaleNum < scaleDen) {
+            if (params.coinbasePaymentWei != 0) {
+                uint256 scaledGross = ((params.minLoanOut + params.maxUsdcForCoinbase) * scaleNum) / scaleDen;
+                effMinLoanOut = scaledGross > params.maxUsdcForCoinbase ? scaledGross - params.maxUsdcForCoinbase : 0;
+            } else {
+                effMinLoanOut = (params.minLoanOut * scaleNum) / scaleDen;
+            }
+        }
         CallbackPayload memory payload = CallbackPayload({
             collateralToken: mp.collateralToken,
             underlyingToken: underlyingToken,
@@ -420,7 +429,7 @@ contract SaturnMorphoLiquidator {
             loanToken: mp.loanToken,
             minUnderlyingOut: scaleNum < scaleDen ? (params.minUnderlyingOut * scaleNum) / scaleDen : params.minUnderlyingOut,
             minUsdcOut: scaleNum < scaleDen ? (params.minUsdcOut * scaleNum) / scaleDen : params.minUsdcOut,
-            minLoanOut: scaleNum < scaleDen ? (params.minLoanOut * scaleNum) / scaleDen : params.minLoanOut,
+            minLoanOut: effMinLoanOut,
             // Keep `minProfit` unscaled as an absolute gas/profit floor so a tiny front-run residual
             // can never truncate the profit check toward 0 and execute at a net gas loss.
             minProfit: params.minProfit,
@@ -447,20 +456,31 @@ contract SaturnMorphoLiquidator {
         scaleNum = params.seizedAssets != 0 ? clampedSeized : clampedRepaid;
         scaleDen = params.seizedAssets != 0 ? params.seizedAssets : params.repaidShares;
 
+        IMorpho(MORPHO).accrueInterest(mp);
+        (,, uint128 totBorrowAssets, uint128 totBorrowShares,,) = IMorpho(MORPHO).market(params.marketId);
+        uint256 oraclePx = IMorphoOracle(mp.oracle).price();
+        uint256 lifDenom = 1e18 - ((0.3e18 * (1e18 - mp.lltv)) / 1e18);
+        uint256 lif = 1e36 / lifDenom;
+        if (lif > 1.15e18) lif = 1.15e18;
+        uint256 shareDenom = uint256(totBorrowShares) + 1e6;
+
         if (clampedSeized != 0) {
-            IMorpho(MORPHO).accrueInterest(mp);
-            (,, uint128 totBorrowAssets, uint128 totBorrowShares,,) = IMorpho(MORPHO).market(params.marketId);
-            uint256 oraclePx = IMorphoOracle(mp.oracle).price();
-            uint256 lifDenom = 1e18 - ((0.3e18 * (1e18 - mp.lltv)) / 1e18);
-            uint256 lif = 1e36 / lifDenom;
-            if (lif > 1.15e18) lif = 1.15e18;
-            uint256 shareDenom = uint256(totBorrowShares) + 1e6;
             uint256 maxDebtAssets = (uint256(liveBorrowShares) * (uint256(totBorrowAssets) + 1)) / shareDenom;
             uint256 maxSeizable = oraclePx != 0 ? (((maxDebtAssets * lif) / 1e18) * 1e36) / oraclePx : clampedSeized;
+            if (maxSeizable == 0) revert NothingToLiquidate();
             if (clampedSeized > maxSeizable && maxSeizable < liveCollateral) {
                 clampedSeized = 0;
                 clampedRepaid = liveBorrowShares;
                 scaleNum = maxSeizable;
+            }
+        } else if (clampedRepaid != 0 && oraclePx != 0) {
+            // SML-L2: Symmetric collateral-constrained clamping for bad-debt / collateral-front-run positions
+            uint256 estDebtAssets = (clampedRepaid * (uint256(totBorrowAssets) + 1)) / shareDenom;
+            uint256 estSeized = (((estDebtAssets * lif) / 1e18) * 1e36) / oraclePx;
+            if (estSeized > liveCollateral) {
+                scaleNum = (clampedRepaid * liveCollateral) / estSeized;
+                clampedSeized = liveCollateral;
+                clampedRepaid = 0;
             }
         }
     }

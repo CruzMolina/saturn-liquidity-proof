@@ -634,18 +634,46 @@ async function collectPendleEntryQuotes(rpc, cfg, sharePriceUsd, blockTag) {
   if (!refQ.ok || refQ.ptOutRaw === 0n) return [];
   const refPtPerUsd = toFloat(refQ.ptOutRaw, 6) / 1000;
 
-  const sizes = [25_000, 50_000, 100_000, 150_000, 200_000, 250_000];
-  const quotes = await Promise.all(
-    sizes.map(async (sz) => {
-      const inRaw = BigInt(Math.round((sz / unitUsd) * 1e6)) * (underDec === 18 ? 10n ** 12n : 1n);
-      const q = await quotePendleAmmEntryRaw(rpc, cfg, inRaw, blockTag);
-      if (!q.ok || q.ptOutRaw === 0n) return null;
-      const ptPerUsd = toFloat(q.ptOutRaw, 6) / sz;
-      const impactBps = Math.max(0, ((refPtPerUsd - ptPerUsd) / refPtPerUsd) * 10000);
-      return { notionalUsd: sz, slippageBps: Number(impactBps.toFixed(1)) };
-    })
-  );
-  return quotes.filter(Boolean);
+  const sizes = [25_000, 50_000, 75_000, 100_000, 150_000, 200_000, 250_000];
+  const quotes = (
+    await Promise.all(
+      sizes.map(async (sz) => {
+        const inRaw = BigInt(Math.round((sz / unitUsd) * 1e6)) * (underDec === 18 ? 10n ** 12n : 1n);
+        const q = await quotePendleAmmEntryRaw(rpc, cfg, inRaw, blockTag);
+        if (!q.ok || q.ptOutRaw === 0n) return null;
+        const ptPerUsd = toFloat(q.ptOutRaw, 6) / sz;
+        const impactBps = Math.max(0, ((refPtPerUsd - ptPerUsd) / refPtPerUsd) * 10000);
+        return { notionalUsd: sz, slippageBps: Number(impactBps.toFixed(1)) };
+      })
+    )
+  ).filter(Boolean);
+
+  // If the highest probed grid point failed (e.g. $50k passed, $75k/$100k hit MarketProportionTooHigh),
+  // binary-search the exact max executable Pendle AMM entry clip between lastPass and firstFail!
+  if (quotes.length > 0 && quotes.length < sizes.length) {
+    const lastPass = quotes[quotes.length - 1].notionalUsd;
+    const firstFail = sizes.find((s) => s > lastPass);
+    if (firstFail) {
+      let lo = lastPass + 1_000;
+      let hi = firstFail - 1_000;
+      let bestPoint = null;
+      for (let i = 0; i < 6 && lo <= hi; i++) {
+        const mid = Math.round((lo + hi) / 2 / 1000) * 1000;
+        const inRaw = BigInt(Math.round((mid / unitUsd) * 1e6)) * (underDec === 18 ? 10n ** 12n : 1n);
+        const q = await quotePendleAmmEntryRaw(rpc, cfg, inRaw, blockTag);
+        if (q.ok && q.ptOutRaw > 0n) {
+          const ptPerUsd = toFloat(q.ptOutRaw, 6) / mid;
+          const impactBps = Math.max(0, ((refPtPerUsd - ptPerUsd) / refPtPerUsd) * 10000);
+          bestPoint = { notionalUsd: mid, slippageBps: Number(impactBps.toFixed(1)) };
+          lo = mid + 1_000;
+        } else {
+          hi = mid - 1_000;
+        }
+      }
+      if (bestPoint && bestPoint.notionalUsd > lastPass) quotes.push(bestPoint);
+    }
+  }
+  return quotes;
 }
 
 // 11-step binary search (~$976 precision) for max profitable 1-tx pure-AMM PT liquidation across [$1k, $2M]
@@ -778,9 +806,31 @@ async function collectPools(rpc, sharePriceUsd, blockTag) {
   const usdatCurveUsdat = toFloat(decodeUint(usdBal1), 6);
 
   const susSizes = [10_000, 25_000, 50_000, 100_000, 200_000, 350_000, 500_000, 750_000, 1_000_000];
-  const [susSpotQuote, ...susCurveQuotesRaw] = await Promise.all([
+  const susBuySizes = [10_000, 25_000, 50_000, 100_000, 250_000, 500_000];
+  const [susSpotQuote, susCurveQuotesRaw, susBuyQuotes] = await Promise.all([
     quoteCurveSusdatAtNav(rpc, 100, nav, blockTag),
-    ...susSizes.map((sz) => quoteCurveSusdatAtNav(rpc, sz, nav, blockTag)),
+    Promise.all(susSizes.map((sz) => quoteCurveSusdatAtNav(rpc, sz, nav, blockTag))),
+    Promise.all(
+      susBuySizes.map(async (sz) => {
+        const dx = BigInt(sz) * 10n ** 6n;
+        const res = await rpc.tryEthCall(
+          ADDRESSES.CURVE_SUSDAT_USDC,
+          SELECTORS.getDyUint + padUint(0) + padUint(1) + padUint(dx),
+          blockTag
+        );
+        if (!res.ok) return null;
+        const sharesOut = toFloat(decodeUint(res.result), 18);
+        const navValueUsd = sharesOut * nav;
+        // Negative slippageBps = discount captured vs NAV when buying sUSDat with USDC on Curve
+        const slippageBps = ((sz - navValueUsd) / sz) * 10000;
+        return {
+          notionalUsd: sz,
+          sharesOut: Number(sharesOut.toFixed(2)),
+          navValueUsd: Number(navValueUsd.toFixed(2)),
+          slippageBps: Number(slippageBps.toFixed(1)),
+        };
+      })
+    ),
   ]);
   const susSpotDiscountBps =
     susSpotQuote && susSpotQuote.usdcOut > 0 ? Number(susSpotQuote.slippageBps.toFixed(1)) : null;
@@ -827,6 +877,7 @@ async function collectPools(rpc, sharePriceUsd, blockTag) {
       totalTvlUsd: Number(susCurveTotal.toFixed(2)),
       usdcSharePct: susCurveTotal > 0 ? Number(((susCurveUsdc / susCurveTotal) * 100).toFixed(1)) : 0,
       quotes: susCurveQuotes,
+      buyQuotes: susBuyQuotes.filter(Boolean),
     },
     curveUsdatUsdc: {
       address: ADDRESSES.CURVE_USDAT_USDC,
@@ -944,6 +995,7 @@ async function collectMorpho(rpc, sharePriceUsd, blockTag, blockTimestamp) {
   // 3. Morpho GraphQL enrichment for borrower positions & warnings
   let gqlMarkets = {};
   let positionsByMarket = {};
+  const verifiedPositions = new Set();
   try {
     const qMarkets = `
       query($ids: [String!]) {
@@ -988,6 +1040,7 @@ async function collectMorpho(rpc, sharePriceUsd, blockTag, blockTimestamp) {
             method: "POST",
             body: JSON.stringify({ query: qPositions, variables: { key: id } }),
           });
+          if (pRes?.errors?.length || !pRes?.data?.marketPositions) return;
           const mid = id.toLowerCase();
           const list = [];
           for (const pos of pRes?.data?.marketPositions?.items || []) {
@@ -1001,6 +1054,7 @@ async function collectMorpho(rpc, sharePriceUsd, blockTag, blockTimestamp) {
           }
           list.sort((a, b) => b.borrowUsd - a.borrowUsd);
           positionsByMarket[mid] = list;
+          verifiedPositions.add(mid);
         } catch {
           // ignore per-market error
         }
@@ -1030,6 +1084,7 @@ async function collectMorpho(rpc, sharePriceUsd, blockTag, blockTimestamp) {
     const rr = restRates[cfg.id.toLowerCase()];
     const gm = gqlMarkets[cfg.id.toLowerCase()];
     const posList = positionsByMarket[cfg.id.toLowerCase()] || [];
+    const positionsVerified = verifiedPositions.has(cfg.id.toLowerCase());
 
     const bonusBps = Number(morphoLiquidationBonusBps(cfg.lltv).toFixed(1));
     const largestBorrowUsd = posList.length > 0 ? posList[0].borrowUsd : oc.borrowUsd;
@@ -1200,7 +1255,8 @@ async function collectMorpho(rpc, sharePriceUsd, blockTag, blockTimestamp) {
       borrowApyPct:
         rr?.borrowApyPct ??
         (gm?.state?.borrowApy !== undefined ? Number((gm.state.borrowApy * 100).toFixed(2)) : null),
-      borrowerCount: posList.length || null,
+      positionsVerified,
+      borrowerCount: positionsVerified ? posList.length : null,
       largestBorrowerUsd: Number(largestBorrowUsd.toFixed(2)),
       largestBorrowerHf,
       hfBuckets,

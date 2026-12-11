@@ -734,10 +734,10 @@ contract SaturnBackstopVault {
         uint256 maxByLiquidity;
         if (ownerShares == totalSupply && vestingProfitAmount != 0) {
             uint256 gross = grossAssets();
-            // Never quote 100% totalSupply when >$1 illiquid assets remain (prevents forfeiting illiquid USDat/PT)
-            maxByLiquidity = gross > avail + 1e6
-                ? (avail * (totalSupply + VIRTUAL_SHARES)) / (gross + VIRTUAL_ASSETS)
-                : ownerShares;
+            // Never quote 100% totalSupply when >$1 illiquid assets remain or share price < 1.0 (VIRTUAL_ASSETS bound)
+            maxByLiquidity = (gross <= avail + 1e6 && avail >= totalSupply)
+                ? ownerShares
+                : (avail * (totalSupply + VIRTUAL_SHARES)) / (gross + VIRTUAL_ASSETS);
         } else {
             maxByLiquidity = convertToShares(avail);
         }
@@ -778,7 +778,7 @@ contract SaturnBackstopVault {
             netClaimUsdat = usdatOwed;
             claimUsd = _scaleUsdat(netClaimUsdat, usdatPx);
             discountBps = PROCESSED_NFT_DISCOUNT_BPS;
-        } else if (st == IWithdrawalQueue.RequestStatus.Requested) {
+        } else if (st == IWithdrawalQueue.RequestStatus.Requested && usdatOwed == 0) {
             netClaimUsdat = IStakedUSDatVault(SUSDAT).previewRedeem(shares);
             claimUsd = _scaleUsdat(netClaimUsdat, usdatPx);
             uint256 nav = grossAssets();
@@ -834,15 +834,15 @@ contract SaturnBackstopVault {
 
     function redeem(uint256 shares, address receiver, address owner) external nonReentrant returns (uint256 assets) {
         if (shares == 0) revert InvalidAmount();
-        if (shares == totalSupply && vestingProfitAmount != 0) {
+        if (balanceOf[owner] == totalSupply && vestingProfitAmount != 0) {
             uint256 gross = grossAssets();
-            uint256 avail = _withdrawableCash();
-            if (avail >= gross || gross > avail + 1e6) {
-                // If fully liquid, release vesting; if >$1 illiquid assets remain, releasing vesting makes
-                // assets > avail so _finishExit reverts InsufficientLiquidUsdc instead of forfeiting to VIRTUAL_SHARES.
+            uint256 avail = _maxLiquidExit(owner);
+            if (shares < totalSupply || avail >= gross || gross > avail + 1e6 || avail < totalSupply) {
+                // Release vesting on partial sole-LP exit or fully-liquid exit; if >$1 illiquid assets remain on
+                // full exit, releasing vesting makes assets > avail so _finishExit reverts InsufficientLiquidUsdc.
                 vestingProfitAmount = 0;
             } else {
-                // Strictly bounded to <= $1 3pool USDT dust so sole LP exits cleanly without losing profit
+                // Strictly bounded to <= $1 3pool USDT dust when avail >= totalSupply so sole LP exits cleanly
                 vestingProfitAmount = gross - avail;
                 vestingStart = block.timestamp;
                 vestingDuration = PROFIT_VESTING_PERIOD;

@@ -29,6 +29,7 @@ const MULTICALL3 = "0xcA11bde05977b3631167028862bE2a173976CA11";
 const MULTICALL3_AGGREGATE3_SEL = "0x82ad56cb";
 const MORPHO_VIRTUAL_ASSETS = 1n;
 const MORPHO_VIRTUAL_SHARES = 1_000_000n;
+const SUSDAT_USDC_CONSTANT_ORACLE = "0x5228f1c53475ec7a7be9099b5bc549268016461d";
 
 // Filter sub-$50 dust inside Morpho GraphQL (`5e13` shares on 6-dec loan tokens w/ 1e6 virtual share offset)
 // so 35 dust wallets can never push real whales out of `first: MAX_VERIFY_PER_MARKET`.
@@ -294,10 +295,14 @@ async function runOnce(rpc) {
       let shadowPriceUsd = null;
       if (shadowCtx) {
         if (st.cfg.collateralKind === "sUSDat") {
-          const factor = st.cfg.label === "sUSDat / USDC" ? 0.945 : 1.0;
+          const factor = st.cfg.oracleAddress.toLowerCase() === SUSDAT_USDC_CONSTANT_ORACLE ? 0.945 : 1.0;
           shadowPriceUsd = shadowCtx.shadowSusNav * factor;
-        } else if (st.cfg.collateralKind === "PT-sUSDat" && shadowCtx.ptTwapUsd) {
-          shadowPriceUsd = shadowCtx.ptTwapUsd * 0.945;
+        } else if (st.cfg.collateralKind === "PT-sUSDat") {
+          // Bound PT-sUSDat shadow price by min(Pendle TWAP, shadowSusNav) * 0.945 so weekend STRC gaps propagate even if TWAP freezes
+          const ptBaseUsd = shadowCtx.ptTwapUsd
+            ? Math.min(shadowCtx.ptTwapUsd, shadowCtx.shadowSusNav)
+            : shadowCtx.shadowSusNav * 0.96;
+          shadowPriceUsd = ptBaseUsd * 0.945;
         }
       }
       if (shadowPriceUsd && shadowPriceUsd > 0) {

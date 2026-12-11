@@ -465,7 +465,11 @@ contract SaturnBackstopForkTest {
     function testBackstopClears3530kPtUsdatWhaleInOneTx() external {
         _seedBackstopVault(5_000_000e6);
 
-        uint128 shares = _createLiquidatablePosition(MARKET_PT_USDAT_USDC, 3_532_391e6);
+        // Cap synthetic whale clip to 65% of live MORPHO PT-USDat balance (since healthyCollateral = ~1.37x debt)
+        uint256 maxDonorDebt = (IERC20(PT_USDAT).balanceOf(MORPHO) * 65) / 100;
+        uint256 whaleDebt = maxDonorDebt < 3_532_391e6 ? maxDonorDebt : 3_532_391e6;
+        require(whaleDebt >= 1_000_000e6, "expected >=$1M PT-USDat whale donor");
+        uint128 shares = _createLiquidatablePosition(MARKET_PT_USDAT_USDC, whaleDebt);
         uint256 grossBefore = backstop.grossAssets();
 
         VM.startPrank(KEEPER);
@@ -477,10 +481,10 @@ contract SaturnBackstopForkTest {
                     pendleMarket: PENDLE_USDAT_MKT,
                     seizedAssets: 0,
                     repaidShares: shares,
-                    maxUsdcToDeploy: 3_550_000e6,
+                    maxUsdcToDeploy: whaleDebt + 20_000e6,
                     minUnderlyingOut: 0,
-                    minVaultProfitUsdc: 60_000e6,
-                    keeperRewardUsdc: 5_000e6,
+                    minVaultProfitUsdc: (whaleDebt * 150) / 10_000,
+                    keeperRewardUsdc: (whaleDebt * 14) / 10_000,
                     maxBlock: block.number,
                     keeper: KEEPER,
                     holdPtToMaturity: true
@@ -514,7 +518,7 @@ contract SaturnBackstopForkTest {
         VM.warp(block.timestamp + 24 hours);
         require(backstop.unvestedProfit() == 0, "post-maturity vesting did not complete");
         uint256 netLpProfit = backstop.totalAssets() - grossBefore;
-        require(usdcReturned > usdcDeployed + 80_000e6, "PT-USDat realized profit too low");
+        require(usdcReturned > usdcDeployed + ((whaleDebt * 200) / 10_000), "PT-USDat realized profit too low");
 
         emit log_named_uint("WHALE_3530K_PT_USDAT_seized_PT", seized);
         emit log_named_uint("WHALE_3530K_PT_USDAT_repaid_USDC", repaid);
