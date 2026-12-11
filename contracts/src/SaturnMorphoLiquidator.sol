@@ -455,10 +455,9 @@ contract SaturnMorphoLiquidator {
             uint256 lif = 1e36 / lifDenom;
             if (lif > 1.15e18) lif = 1.15e18;
             uint256 shareDenom = uint256(totBorrowShares) + 1e6;
-            uint256 maxDebtAssets =
-                (uint256(liveBorrowShares) * (uint256(totBorrowAssets) + 1) + shareDenom - 1) / shareDenom;
-            uint256 maxSeizable = oraclePx != 0 ? (maxDebtAssets * lif * 1e18 + oraclePx - 1) / oraclePx : clampedSeized;
-            if (clampedSeized >= maxSeizable && maxSeizable < liveCollateral) {
+            uint256 maxDebtAssets = (uint256(liveBorrowShares) * (uint256(totBorrowAssets) + 1)) / shareDenom;
+            uint256 maxSeizable = oraclePx != 0 ? (((maxDebtAssets * lif) / 1e18) * 1e36) / oraclePx : clampedSeized;
+            if (clampedSeized > maxSeizable && maxSeizable < liveCollateral) {
                 clampedSeized = 0;
                 clampedRepaid = liveBorrowShares;
                 scaleNum = maxSeizable;

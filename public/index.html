@@ -460,7 +460,8 @@
           <h2>5. Realistic Looping &amp; Carry Simulator (Enforces Idle Caps, IRM Kink, Oracle Haircut &amp; Exit Slippage)</h2>
           <div class="hint">Models post-trade AdaptiveCurveIRM borrow spikes, oracle-vs-spot haircuts, pure on-chain PendleRouterStatic AMM entry/exit + Curve quotes, and weekend STRC gap shocks</div>
         </div>
-        <div style="display:flex; gap:6px; flex-wrap:wrap;">
+        <div style="display:flex; gap:6px; flex-wrap:wrap; align-items:center;">
+          <button class="btn" id="sim-entry-toggle" style="display:none;" onclick="toggleSimEntryMode()" title="Toggle sUSDat acquisition route: Primary Mint @ NAV vs Curve Spot Discount">Entry: Primary Mint</button>
           <button class="btn" id="sim-exit-curve" onclick="setSimExitMode('curve')">Instant Curve Exit</button>
           <button class="btn active" id="sim-exit-queue" onclick="setSimExitMode('queue_curve')">Queue / Maturity → Curve</button>
           <button class="btn" id="sim-exit-kyb" onclick="setSimExitMode('queue_kyb')" title="Requires whitelisted PYUSDx MM/solver par-fill access">Queue / Maturity → Solver (5bp KYB)</button>
@@ -530,14 +531,14 @@
     <details class="section card" style="padding:14px 18px;">
       <summary style="cursor:pointer; list-style:none; display:flex; flex-wrap:wrap; justify-content:space-between; align-items:center; gap:10px;">
         <div>
-          <strong style="font-size:13px;">Engineering R&amp;D Reference Contracts (Undeployed · Unaudited · 60/60 Live Mainnet Fork-Tested)</strong>
+          <strong style="font-size:13px;">Engineering R&amp;D Reference Contracts (Undeployed · Unaudited · 61/61 Live Mainnet Fork-Tested)</strong>
           <div style="font-size:11.5px; color:var(--muted); margin-top:2px;">Open-source Solidity reference architectures verified in Foundry fork CI; click to view source links (not live deployed TVL).</div>
         </div>
-        <span class="badge neutral">R&amp;D Reference · 60/60 Fork Proofs ▾</span>
+        <span class="badge neutral">R&amp;D Reference · 61/61 Fork Proofs ▾</span>
       </summary>
       <div style="display:flex; gap:8px; flex-wrap:wrap; margin-top:12px; padding-top:10px; border-top:1px solid var(--border);">
         <a class="badge neutral" href="https://github.com/CruzMolina/saturn-liquidity-proof/blob/main/contracts/src/SaturnMorphoLiquidator.sol" target="_blank" rel="noopener noreferrer">SaturnMorphoLiquidator.sol (16/16 Fork) ↗</a>
-        <a class="badge neutral" href="https://github.com/CruzMolina/saturn-liquidity-proof/blob/main/contracts/src/SaturnBackstopVault.sol" target="_blank" rel="noopener noreferrer">SaturnBackstopVault.sol (44/44 Fork) ↗</a>
+        <a class="badge neutral" href="https://github.com/CruzMolina/saturn-liquidity-proof/blob/main/contracts/src/SaturnBackstopVault.sol" target="_blank" rel="noopener noreferrer">SaturnBackstopVault.sol (45/45 Fork) ↗</a>
         <a class="badge neutral" href="https://github.com/CruzMolina/saturn-liquidity-proof/blob/main/bot/monitor.mjs" target="_blank" rel="noopener noreferrer">Read-Only Morpho Monitor (bot/monitor.mjs) ↗</a>
       </div>
     </details>
@@ -556,6 +557,7 @@
     let ACTIVE_POOL = "susdat";
     let CHART_ZOOM_EXEC = true;
     let SIM_EXIT_MODE = "queue_curve";
+    let SIM_SUSDAT_ENTRY = "mint";
     let SIM_SHOCK_PCT = 0;
     const IS_LOCAL_HOST =
       window.location.hostname === "127.0.0.1" ||
@@ -727,8 +729,8 @@
       const pSusForKpi = pendleMarkets.find((p) => p.name === "sUSDat");
       const pUsdForKpi = pendleMarkets.find((p) => p.name === "USDat");
       const preKinkOfKpi = (m) => Math.max(0, (m.supplyUsd || 0) * 0.9 - (m.borrowUsd || 0));
-      // Solve exact post-IRM utilization where borrow APY stays >= +50 bps below PT implied APY
-      // (prevents pre-trade low-util borrow rates from overstating headroom when rateAtTarget > PT implied APY).
+      // Solve exact post-IRM utilization where borrow APY stays >= +50 bps below PT implied APY, AND cap by live
+      // PendleRouterStatic pure-AMM entry depth so KPI 5 never advertises headroom above executable Pendle AMM entry!
       const MIN_NET_CARRY_PCT = 0.5;
       const ptUsableCarryMarkets = primaryForKpi
         .filter((m) => {
@@ -738,15 +740,26 @@
         })
         .map((m) => {
           const ptY = m.collateralKind === "PT-sUSDat" ? pSusForKpi.impliedApyPct : pUsdForKpi.impliedApyPct;
-          const usableUsd = maxPositiveCarryPreKinkUsd(m, ptY, MIN_NET_CARRY_PCT);
+          const irmUsd = maxPositiveCarryPreKinkUsd(m, ptY, MIN_NET_CARRY_PCT);
+          const maxPendleEntry =
+            m.pendleEntryQuotes && m.pendleEntryQuotes.length > 0
+              ? m.pendleEntryQuotes[m.pendleEntryQuotes.length - 1].notionalUsd
+              : null;
+          const usableUsd = maxPendleEntry !== null ? Math.min(irmUsd, maxPendleEntry) : irmUsd;
+          const pendleCapped = maxPendleEntry !== null && irmUsd > maxPendleEntry + 1000;
           const rawPreKink = preKinkOfKpi(m);
-          const irmCapped = rawPreKink > usableUsd + 1000;
-          const uCapPct = m.supplyUsd > 0 ? Math.round(((m.borrowUsd + usableUsd) / m.supplyUsd) * 100) : 90;
+          const irmCapped = !pendleCapped && rawPreKink > irmUsd + 1000;
+          const uCapPct = m.supplyUsd > 0 ? Math.round(((m.borrowUsd + irmUsd) / m.supplyUsd) * 100) : 90;
           return {
             short: m.collateralKind === "PT-sUSDat" ? "PT-sUSDat" : `PT-USDat/${m.loanSymbol}`,
             preKink: usableUsd,
+            irmUsd,
             spreadBps: m.borrowApyPct != null ? Math.round((ptY - m.borrowApyPct) * 100) : 0,
-            irmCapTag: irmCapped ? `≤${uCapPct}%u` : "",
+            capNote: pendleCapped
+              ? `Pendle AMM cap; ${fmtUsd(irmUsd)} IRM`
+              : irmCapped
+                ? `≤${uCapPct}%u IRM`
+                : `+${m.borrowApyPct != null ? Math.round((ptY - m.borrowApyPct) * 100) : 0}bp`,
           };
         });
       const ptPosCarryPreKinkUsd = ptUsableCarryMarkets.reduce((acc, x) => acc + x.preKink, 0);
@@ -770,14 +783,14 @@
         spreadEl.textContent = carryTag;
         spreadEl.style.color = "var(--green)";
         document.getElementById("kpi-spread-sub").textContent =
-          `${fmtUsd(ptSusPreKink)} PT-sUSDat open · ${fmtUsd(ptPosCarryPreKinkUsd)} PT >+50bp post-IRM`;
+          `${fmtUsd(ptSusPreKink)} PT-sUSDat open · ${fmtUsd(ptPosCarryPreKinkUsd)} PT executable`;
       } else {
-        spreadLbl.textContent = "PT Usable-Carry Headroom";
+        spreadLbl.textContent = "PT Executable Carry Cap";
         spreadEl.textContent = fmtUsd(ptPosCarryPreKinkUsd);
         spreadEl.style.color = ptPosCarryPreKinkUsd >= 100000 ? "var(--amber)" : "var(--red)";
         const usableParts = ptUsableCarryMarkets
           .filter((x) => x.preKink >= 1000)
-          .map((x) => `${x.short} ${fmtUsd(x.preKink)} (${x.irmCapTag ? x.irmCapTag + " IRM" : `+${x.spreadBps}bp`})`);
+          .map((x) => `${x.short} ${fmtUsd(x.preKink)} (${x.capNote})`);
         const subParts = [
           ...usableParts,
           ...(ptSusPreKink < 1000
@@ -809,7 +822,16 @@
           } else if (lc.status === "ORACLE_FROZEN") {
             statusBadge = `<span class="badge red">ORACLE FROZEN</span>`;
           } else {
-            statusBadge = `<span class="badge amber">REFILL / BACKSTOP</span>`;
+            // Distinguish active near-term liquidation risk (<1.10 HF > 1-tx clear) from healthy tail-whale markets (>1.20 HF)
+            const lt110 = (m.hfBuckets?.lt105Usd ?? 0) + (m.hfBuckets?.b105to110Usd ?? 0);
+            const maxClear = m.maxSingleTxClearUsd || 0;
+            if (lt110 < 1000 && (m.minHealthFactor === null || m.minHealthFactor >= 1.2)) {
+              statusBadge = `<span class="badge neutral" title="No active borrowers below 1.20 HF; largest tail whale exceeds 1-tx Curve depth">TAIL REFILL</span>`;
+            } else if (lt110 <= maxClear) {
+              statusBadge = `<span class="badge green" title="All active <1.10 HF debt (${fmtUsd(lt110)}) clears within 1-tx Curve depth (${fmtUsd(maxClear)}); only full tail whale needs refill">NEAR-TERM OK</span>`;
+            } else {
+              statusBadge = `<span class="badge amber" title="Active <1.10 HF debt (${fmtUsd(lt110)}) exceeds 1-tx secondary depth (${fmtUsd(maxClear)})">REFILL / BACKSTOP</span>`;
+            }
             const pctStr = lc.clearablePctOfLargest !== undefined ? `${lc.clearablePctOfLargest}% in 1st tx` : "Partial";
             const refillNote =
               m.collateralKind === "PT-USDat"
@@ -1029,14 +1051,14 @@
       if (qa) {
         const ageNote =
           qa.oldestExecutableAgeHours !== null && qa.oldestExecutableAgeHours !== undefined
-            ? ` (oldest submitted <strong style="color:${qa.oldestExecutableAgeHours >= 24 ? "var(--amber)" : "var(--text)"};">${qa.oldestExecutableAgeHours}h ago</strong>${qa.executableOver24hCount > 0 ? `, ${qa.executableOver24hCount} &gt;24h` : ""})`
+            ? ` (oldest ticket originally submitted <strong>${qa.oldestExecutableAgeHours}h ago</strong>; submission age includes prior limit-blocked wait before NAV crossed user minSharePrice)`
             : "";
         const inProgNote =
           qa.inProgressCount > 0
             ? `, <strong>${qa.inProgressCount} (${fmtUsd(qa.inProgressUsdatUsd)})</strong> in progress`
             : "";
         document.getElementById("note-queue-body").innerHTML =
-          `Of <strong>${qa.activeNfts} active queue NFTs</strong>: <strong>${qa.executablePendingCount} request${qa.executablePendingCount === 1 ? "" : "s"} (${fmtUsd(qa.executablePendingUsdatUsd)})</strong>${ageNote} ${qa.executablePendingCount === 1 ? "is" : "are"} executable at live net share price ($${qa.liveNetRedeemSharePriceUsd.toFixed(4)}; note: submission age includes time spent below user limit price before NAV rebounded), <strong>${qa.limitBlockedPendingCount} (${fmtUsd(qa.limitBlockedPendingUsdatUsd)})</strong> are blocked by users' own <code>minSharePrice &gt; NAV</code> limits${inProgNote}, and <strong>${qa.processedUnclaimedCount} (${fmtUsd(vault.processedUnclaimedUsdatUsd)})</strong> are already processed &amp; segregated. Mode: <code>${modeDesc}</code>.`;
+          `Of <strong>${qa.activeNfts} active queue NFTs</strong>: <strong>${qa.executablePendingCount} request${qa.executablePendingCount === 1 ? "" : "s"} (${fmtUsd(qa.executablePendingUsdatUsd)})</strong>${ageNote} ${qa.executablePendingCount === 1 ? "is" : "are"} currently executable at live net share price ($${qa.liveNetRedeemSharePriceUsd.toFixed(4)}), <strong>${qa.limitBlockedPendingCount} (${fmtUsd(qa.limitBlockedPendingUsdatUsd)})</strong> are blocked by users' own <code>minSharePrice &gt; NAV</code> limits${inProgNote}, and <strong>${qa.processedUnclaimedCount} (${fmtUsd(vault.processedUnclaimedUsdatUsd)})</strong> are already processed &amp; segregated. Mode: <code>${modeDesc}</code>.`;
       } else {
         document.getElementById("note-queue-body").innerHTML =
           `Per <code>StakedUSDat.redeemQueuedShares()</code>, processed claims (${fmtUsd(vault.processedUnclaimedUsdatUsd)}) are already deducted from <code>usdatBalance()</code> and segregated inside <a href="https://etherscan.io/address/0x4Bc9FEC04F0F95e9b42a3EF18F3C96fB57923D2e" target="_blank" rel="noopener noreferrer"><code>WithdrawalQueueERC721</code></a>. Mode: <code>${modeDesc}</code>.`;
@@ -1067,8 +1089,10 @@
       const primAgeTag = isPrimStale ? " stale" : isPrimLagging ? " lagging" : "";
       document.getElementById("kv-primary").innerHTML =
         `<a href="https://etherscan.io/address/${oracle.primaryFeed}" target="_blank" rel="noopener noreferrer" style="color:var(--text);">$${oracle.primaryPriceUsd.toFixed(4)}</a> <span style="color:${primAgeColor};font-size:12px;">(${fmtAge(oracle.primaryAgeSec)}${primAgeTag})</span>`;
+      const isRefStale = oracle.referenceAgeSec >= staleWarnSec;
+      const refAgeColor = isRefStale ? "var(--amber)" : "var(--muted)";
       document.getElementById("kv-reference").innerHTML =
-        `<a href="https://etherscan.io/address/${oracle.referenceFeed}" target="_blank" rel="noopener noreferrer" style="color:var(--text);">$${oracle.referencePriceUsd.toFixed(4)}</a> <span style="color:var(--muted);font-size:12px;">(${fmtAge(oracle.referenceAgeSec)})</span>`;
+        `<a href="https://etherscan.io/address/${oracle.referenceFeed}" target="_blank" rel="noopener noreferrer" style="color:var(--text);">$${oracle.referencePriceUsd.toFixed(4)}</a> <span style="color:${refAgeColor};font-size:12px;">(${fmtAge(oracle.referenceAgeSec)}${isRefStale ? " stale" : ""})</span>`;
       document.getElementById("kv-staleness").textContent =
         `${Math.round(oracle.maxApiStalenessSec / 3600)}h max age · Mode: ${vault.marketMode}`;
       document.getElementById("kv-fees").textContent =
@@ -1250,6 +1274,28 @@
       renderPoolView();
     }
 
+    function toggleSimEntryMode() {
+      SIM_SUSDAT_ENTRY = SIM_SUSDAT_ENTRY === "mint" ? "curve_spot" : "mint";
+      updateSimEntryBtn();
+      renderSim();
+    }
+
+    function updateSimEntryBtn() {
+      const btn = document.getElementById("sim-entry-toggle");
+      if (!btn || !SNAP) return;
+      const mid = document.getElementById("sim-market")?.value;
+      const m = SNAP.morphoMarkets?.find((x) => x.marketId === mid);
+      const isSpotSus = m && m.collateralKind === "sUSDat";
+      btn.style.display = isSpotSus ? "inline-flex" : "none";
+      if (!isSpotSus) return;
+      const spotDisc = Math.round(SNAP.pools.curveSusdatUsdc?.spotDiscountBps || 0);
+      btn.classList.toggle("active", SIM_SUSDAT_ENTRY === "curve_spot");
+      btn.textContent =
+        SIM_SUSDAT_ENTRY === "curve_spot"
+          ? `Entry: Curve Spot (${spotDisc > 0 ? "-" + spotDisc + "bp" : "mkt"})`
+          : "Entry: Primary Mint";
+    }
+
     function setSimExitMode(mode) {
       SIM_EXIT_MODE = mode;
       document.getElementById("sim-exit-curve").classList.toggle("active", mode === "curve");
@@ -1412,12 +1458,13 @@
       const pSus = SNAP.pendleMarkets.find((p) => p.name === "sUSDat");
       const pUsd = SNAP.pendleMarkets.find((p) => p.name === "USDat");
 
-      let defYield = 11.0;
+      // Default sUSDat yield to live Pendle PT-sUSDat implied APY (editable) instead of a hardcoded figure
+      let defYield = pSus?.impliedApyPct ?? 9.0;
       const spotDiscVal = SNAP.pools.curveSusdatUsdc?.spotDiscountBps ?? SNAP.pools.curveSusdatUsdc?.quotes?.[0]?.slippageBps;
       const spotDiscNote = spotDiscVal !== null && spotDiscVal !== undefined && spotDiscVal > 20
         ? ` · Curve spot trades ~${Math.round(spotDiscVal)}bp below NAV`
         : "";
-      let yieldHint = `Custom assumption (variable STRC yield, not guaranteed${spotDiscNote})`;
+      let yieldHint = `Editable assumption (defaults to live PT-sUSDat implied APY; variable STRC yield not guaranteed${spotDiscNote})`;
       if (m.collateralKind === "PT-sUSDat" && pSus) {
         defYield = pSus.impliedApyPct;
         yieldHint = `Live Pendle PT-sUSDat implied APY (fixed in sUSDat shares to ${m.ptExpiry?.slice(0, 10) || "expiry"}; STRC MTM risk applies; non-KYB USDC→sUSDat entry adds Curve leg)`;
@@ -1425,6 +1472,7 @@
         defYield = pUsd.impliedApyPct;
         yieldHint = `Live Pendle PT-USDat implied APY (1:1 USDat at ${m.ptExpiry?.slice(0, 10) || "expiry"}; live PendleRouterStatic AMM entry/exit; assumes USDat in hand, non-KYB USDC→USDat adds Curve leg)`;
       }
+      updateSimEntryBtn();
 
       // Raise leverage slider max to 11x for 91.5% LLTV PT markets (8x for spot sUSDat) and disable STRC shock on PT-USDat
       const levEl = document.getElementById("sim-lev");
@@ -1569,13 +1617,16 @@
       const exitSlipBps = isQueueExit
         ? (isSusUnderlying ? (SNAP.vault.redemptionFeeBps ?? 10) + usdatToUsdcExitBps : usdatToUsdcExitBps)
         : pendleExitBps + curveInstantSlipBps;
+      const spotDiscBps = SNAP.pools.curveSusdatUsdc?.spotDiscountBps ?? 0;
       const entryFrictionBps =
         m.collateralKind === "sUSDat"
-          ? (SNAP.vault.depositFeeBps ?? 0)
+          ? SIM_SUSDAT_ENTRY === "curve_spot"
+            ? Math.max(-spotDiscBps, -spotDiscBps + Math.max(0, curveInstantSlipBps - spotDiscBps))
+            : (SNAP.vault.depositFeeBps ?? 0)
           : (m.pendleEntryQuotes && m.pendleEntryQuotes.length > 0
               ? interpolateSlippageBps(m.pendleEntryQuotes, totalCollat)
               : 15);
-      const roundTripBps = entryFrictionBps + exitSlipBps;
+      const roundTripBps = Math.max(0, entryFrictionBps + exitSlipBps);
 
       const netApy = yApy * lev - postBorrowApy * (lev - 1);
       const feeCostUsd = totalCollat * (roundTripBps / 10000);
@@ -1676,8 +1727,10 @@
       const qFeeTag = SNAP.vault.marketMode === "Elevated" ? `${qFeeBps}bp off-hrs (10bp mkt)` : `${qFeeBps}bp queue`;
       const entryLegTag =
         entryFrictionBps > 0.4
-          ? `${Math.round(entryFrictionBps)}bp ${m.collateralKind.startsWith("PT") ? "Pendle entry" : "deposit"} + `
-          : "";
+          ? `${Math.round(entryFrictionBps)}bp ${m.collateralKind.startsWith("PT") ? "Pendle entry" : SIM_SUSDAT_ENTRY === "curve_spot" ? "Curve spot" : "deposit"} + `
+          : entryFrictionBps < -0.4
+            ? `${Math.round(entryFrictionBps)}bp Curve spot + `
+            : "";
       const exitLegTag = isQueueExit
         ? `${isSusUnderlying ? qFeeTag + " + " : ""}${Math.round(usdatToUsdcExitBps)}bp ${isQueueKyb ? "KYB solver" : "Curve USDat→USDC"}`
         : pendleExitBps > 0

@@ -720,7 +720,10 @@ contract SaturnBackstopVault {
     function maxWithdraw(address owner) public view returns (uint256) {
         uint256 avail = _maxLiquidExit(owner);
         if (avail == 0) return 0;
-        uint256 ownerAssets = convertToAssets(balanceOf[owner]);
+        uint256 bal = balanceOf[owner];
+        // Consistent with sole-LP vesting release in withdraw(): quote against grossAssets() when sole LP
+        uint256 nav = bal == totalSupply ? grossAssets() : totalAssets();
+        uint256 ownerAssets = (bal * (nav + VIRTUAL_ASSETS)) / (totalSupply + VIRTUAL_SHARES);
         return ownerAssets < avail ? ownerAssets : avail;
     }
 
@@ -728,7 +731,16 @@ contract SaturnBackstopVault {
         uint256 avail = _maxLiquidExit(owner);
         if (avail == 0) return 0;
         uint256 ownerShares = balanceOf[owner];
-        uint256 maxByLiquidity = convertToShares(avail);
+        uint256 maxByLiquidity;
+        if (ownerShares == totalSupply && vestingProfitAmount != 0) {
+            uint256 gross = grossAssets();
+            // Never quote 100% totalSupply when >$1 illiquid assets remain (prevents forfeiting illiquid USDat/PT)
+            maxByLiquidity = gross > avail + 1e6
+                ? (avail * (totalSupply + VIRTUAL_SHARES)) / (gross + VIRTUAL_ASSETS)
+                : ownerShares;
+        } else {
+            maxByLiquidity = convertToShares(avail);
+        }
         return ownerShares < maxByLiquidity ? ownerShares : maxByLiquidity;
     }
 
@@ -825,10 +837,12 @@ contract SaturnBackstopVault {
         if (shares == totalSupply && vestingProfitAmount != 0) {
             uint256 gross = grossAssets();
             uint256 avail = _withdrawableCash();
-            if (avail >= gross) {
+            if (avail >= gross || gross > avail + 1e6) {
+                // If fully liquid, release vesting; if >$1 illiquid assets remain, releasing vesting makes
+                // assets > avail so _finishExit reverts InsufficientLiquidUsdc instead of forfeiting to VIRTUAL_SHARES.
                 vestingProfitAmount = 0;
-            } else if (avail + unvestedProfit() > gross) {
-                // Release all unvested profit covered by liquid cash (survives sub-$1 USDT dust from 3pool swaps!)
+            } else {
+                // Strictly bounded to <= $1 3pool USDT dust so sole LP exits cleanly without losing profit
                 vestingProfitAmount = gross - avail;
                 vestingStart = block.timestamp;
                 vestingDuration = PROFIT_VESTING_PERIOD;
@@ -1550,7 +1564,7 @@ contract SaturnBackstopVault {
         // AUSD via Uniswap v3 1bp exactOutputSingle (tighter +5 bps cap blocks atomic UniV3 self-sandwiching)
         uint256 maxPegAusd = ((repaidAssets * (BPS + MAX_AUSD_SWAP_PREMIUM_BPS)) / BPS) + 100;
         uint256 capAusd = maxUsdcToDeploy < maxPegAusd ? maxUsdcToDeploy : maxPegAusd;
-        uint256 availLiq = liquidUsdc();
+        uint256 availLiq = _withdrawableCash();
         if (capAusd > availLiq) capAusd = availLiq;
         _withdrawUsdcTo(capAusd, address(this));
         _approve(USDC, UNISWAP_ROUTER, capAusd);

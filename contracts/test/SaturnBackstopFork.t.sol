@@ -2861,7 +2861,69 @@ contract SaturnBackstopForkTest {
         );
     }
 
-    // ============ Proof 37: Basic Safety Reverts ============
+    // ============ Exploit Regression #37 (Round-11 MEDIUM-1 & LOW-1): Sole-LP Redeem Cannot Forfeit Illiquid USDat ============
+
+    function testSoleLpRedeemWithIlliquidUsdatCannotForfeitToVirtualShares() external {
+        _seedBackstopVault(1_000_000e6);
+        uint256 liveStrcon = ISTRConOracle(STRCON_ORACLE).getPrice();
+        VM.warp(block.timestamp + 25 hours);
+        VM.mockCall(STRCON_ORACLE, abi.encodeCall(ISTRConOracle.getPrice, ()), abi.encode(liveStrcon));
+
+        // Liquidate $300k sUSDat/USDC (~+$20k unvested profit), settle NFT, and unwind all EXCEPT $10k trackedUsdat.
+        // Now avail (~$1.01M) > totalAssets (~$1.00M) while $10k illiquid USDat remains (gross - avail = $10k > $1 dust).
+        uint128 susShares = _createLiquidatablePosition(MARKET_SUSDAT_USDC, 300_000e6);
+        VM.startPrank(KEEPER);
+        (,,,, uint256 tid) = backstop.liquidateToBackstop(
+            SaturnBackstopVault.BackstopLiquidationParams({
+                marketId: MARKET_SUSDAT_USDC,
+                borrower: BORROWER,
+                pendleMarket: address(0),
+                seizedAssets: 0,
+                repaidShares: susShares,
+                maxUsdcToDeploy: 305_000e6,
+                minUnderlyingOut: 0,
+                minVaultProfitUsdc: 10_000e6,
+                keeperRewardUsdc: 0,
+                maxBlock: block.number,
+                keeper: address(0),
+                holdPtToMaturity: false
+            })
+        );
+        VM.stopPrank();
+        require(tid != 0, "expected whale NFT");
+
+        _processQueueTokenOnFork(tid);
+        uint256 claimed = backstop.claimProcessedNft(tid);
+        uint256 toFill = claimed - 10_000e6;
+        VM.startPrank(AAVE_USDC_POOL);
+        _safeTransfer(USDC, KEEPER, toFill);
+        VM.stopPrank();
+        VM.startPrank(KEEPER);
+        IERC20(USDC).approve(address(backstop), toFill);
+        backstop.fillUsdatForUsdc(toFill);
+        VM.stopPrank();
+
+        uint256 lpShares = backstop.balanceOf(LP_1);
+        require(backstop.unvestedProfit() > 12_000e6, "expected >$12k unvested profit");
+
+        // MEDIUM-1: maxRedeem MUST be strictly < totalSupply, and redeem(totalSupply) MUST revert InsufficientLiquidUsdc!
+        uint256 maxR = backstop.maxRedeem(LP_1);
+        require(maxR > 0 && maxR < lpShares, "MEDIUM-1: maxRedeem advertised 100% totalSupply despite $10k illiquid USDat");
+        // LOW-1: maxWithdraw quotes against grossAssets (capped at avail) matching withdraw()
+        require(backstop.maxWithdraw(LP_1) > 1_005_000e6, "LOW-1: sole-LP maxWithdraw did not reflect grossAssets");
+
+        VM.startPrank(LP_1);
+        VM.expectPartialRevert(SaturnBackstopVault.InsufficientLiquidUsdc.selector);
+        backstop.redeem(lpShares, LP_1, LP_1);
+
+        // Redeeming maxRedeem(LP_1) succeeds AND retains LP_1 shares backing the remaining $10k illiquid USDat!
+        uint256 redeemed = backstop.redeem(maxR, LP_1, LP_1);
+        VM.stopPrank();
+        require(redeemed > 980_000e6 && backstop.balanceOf(LP_1) > 5_000e6, "MEDIUM-1: safe maxRedeem exit failed");
+        VM.clearMockedCalls();
+    }
+
+    // ============ Proof 38: Basic Safety Reverts ============
 
     function testBackstopSafetyReverts() external {
         VM.expectRevert(SaturnBackstopVault.BadCallback.selector);

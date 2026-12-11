@@ -500,8 +500,9 @@ async function quoteCurveSusdatAtNav(rpc, usdNotional, nav, blockTag) {
   }
   const slippageBps = ((usdNotional - q.usdcOut) / usdNotional) * 10000;
   // Align snapshot PASS flags with Section 1 & UI's +25 bps net liquidator profit hurdle
+  // (sUSDat/USDC 91.5% LLTV includes ConstantOracle 0.945 -5.5% haircut)
   const maxSlip86Bps = (1 - 1 / morphoLif(0.86)) * 10000 - 25;
-  const maxSlip915Bps = (1 - 1 / morphoLif(0.915)) * 10000 - 25;
+  const maxSlip915OracleAdjBps = (1 - 0.945 / morphoLif(0.915)) * 10000 - 25;
   return {
     notionalUsd: usdNotional,
     sharesIn: Number((usdNotional / nav).toFixed(2)),
@@ -509,7 +510,7 @@ async function quoteCurveSusdatAtNav(rpc, usdNotional, nav, blockTag) {
     effectivePricePerShare: Number((q.usdcOut / (usdNotional / nav)).toFixed(6)),
     slippageBps: Number(slippageBps.toFixed(1)),
     clears86LltvAtNav: slippageBps <= maxSlip86Bps,
-    clears915LltvAtNav: slippageBps <= maxSlip915Bps,
+    clears915LltvAtNav: slippageBps <= maxSlip915OracleAdjBps,
   };
 }
 
@@ -647,12 +648,12 @@ async function collectPendleEntryQuotes(rpc, cfg, sharePriceUsd, blockTag) {
   return quotes.filter(Boolean);
 }
 
-// 9-step binary search (~$930 precision) for max profitable 1-tx pure-AMM PT liquidation
+// 11-step binary search (~$976 precision) for max profitable 1-tx pure-AMM PT liquidation across [$1k, $2M]
 async function findMaxPtLiquidationUsd(rpc, cfg, oraclePriceRaw, blockTag, spotRefOutPerPt) {
-  let lo = 25_000;
-  let hi = 500_000;
+  let lo = 1_000;
+  let hi = 2_000_000;
   let best = 0;
-  for (let i = 0; i < 9; i++) {
+  for (let i = 0; i < 11; i++) {
     const mid = Math.floor((lo + hi) / 2);
     try {
       const seizedPt = calcSeizedBaseUnits(mid, oraclePriceRaw, cfg.lltv);
@@ -845,16 +846,20 @@ async function collectPools(rpc, sharePriceUsd, blockTag) {
 async function collectMorpho(rpc, sharePriceUsd, blockTag, blockTimestamp) {
   const ids = CURATED_MORPHO_MARKETS.map((m) => m.id);
 
-  // 1. Authoritative on-chain reads: IMorpho.market(id) + IMorphoOracle.price()
+  // 1. Authoritative on-chain reads: IMorpho.market(id) + IMorphoOracle.price() + AdaptiveCurveIRM.rateAtTarget(id)
+  const ADAPTIVE_CURVE_IRM = "0x870aC11D48B15DB9a138Cf899d20F13F79Ba00BC";
   const onchainStates = await Promise.all(
     CURATED_MORPHO_MARKETS.map(async (cfg) => {
-      const [mktHex, oracleRes] = await Promise.all([
+      const [mktHex, oracleRes, rateRes] = await Promise.all([
         rpc.ethCall(ADDRESSES.MORPHO, SELECTORS.market + padBytes32(cfg.id), blockTag),
         rpc.tryEthCall(cfg.oracleAddress, SELECTORS.price, blockTag),
+        rpc.tryEthCall(ADAPTIVE_CURVE_IRM, SELECTORS.rateAtTarget + padBytes32(cfg.id), blockTag),
       ]);
       const supplyRaw = decodeUint(mktHex, 0);
       const borrowRaw = decodeUint(mktHex, 2);
       const lastUpdate = Number(decodeUint(mktHex, 4));
+      const feeWad = Number(decodeUint(mktHex, 5)) / 1e18;
+      const onchainRateAtTarget = rateRes.ok ? Number(decodeUint(rateRes.result)) / 1e18 : null;
       const supplyUsd = toFloat(supplyRaw, cfg.loanDecimals);
       const borrowUsd = toFloat(borrowRaw, cfg.loanDecimals);
       const idleUsd = Math.max(0, supplyUsd - borrowUsd);
@@ -871,6 +876,8 @@ async function collectMorpho(rpc, sharePriceUsd, blockTag, blockTimestamp) {
         idleUsd,
         utilPct,
         lastUpdate,
+        feeWad,
+        onchainRateAtTarget,
         oracleLive: oracleRes.ok,
         oracleError: oracleRes.ok ? null : oracleRes.error,
         oraclePriceRaw,
@@ -879,20 +886,25 @@ async function collectMorpho(rpc, sharePriceUsd, blockTag, blockTimestamp) {
     })
   );
 
-  // 2. Morpho REST API (/v0/blue/markets/1:<id>/state) for exact AdaptiveCurveIRM rateAtTarget + APYs
-  //    Also accrue Morpho interest locally over (blockTimestamp - lastUpdate) so supply/borrow/idle/util reflect live state.
+  // 2. Authoritative on-chain AdaptiveCurveIRM accrual & APYs (fallback to Morpho REST /state only if rateAtTarget missing)
   let restRates = {};
+  let usedRestFallback = false;
   let apiSource = "onchain";
   await Promise.all(
     CURATED_MORPHO_MARKETS.map(async (cfg, idx) => {
       try {
-        const r = await fetchJson(`https://api.morpho.org/v0/blue/markets/1:${cfg.id}/state`);
-        const d = r?.data;
-        if (!d?.rate_at_target_per_second_wad) return;
-        const rateAtTarget = Number(d.rate_at_target_per_second_wad) / 1e18;
         const st = onchainStates[idx];
+        let rateAtTarget = st.onchainRateAtTarget;
+        let fee = st.feeWad || 0;
+        if (!rateAtTarget) {
+          const r = await fetchJson(`https://api.morpho.org/v0/blue/markets/1:${cfg.id}/state`);
+          const d = r?.data;
+          if (!d?.rate_at_target_per_second_wad) return;
+          rateAtTarget = Number(d.rate_at_target_per_second_wad) / 1e18;
+          fee = Number(d.fee_wad || "0") / 1e18;
+          usedRestFallback = true;
+        }
         const uRaw = st.utilPct / 100;
-        const fee = Number(d.fee_wad || "0") / 1e18;
         const err = uRaw > 0.9 ? (uRaw - 0.9) / 0.1 : (uRaw - 0.9) / 0.9;
         const coeff = uRaw > 0.9 ? 3 : 0.75;
         const borrowRatePerSec = rateAtTarget * (1 + coeff * err);
@@ -923,7 +935,11 @@ async function collectMorpho(rpc, sharePriceUsd, blockTag, blockTimestamp) {
       }
     })
   );
-  if (Object.keys(restRates).length > 0) apiSource = "onchain + morpho-rest";
+  if (usedRestFallback) {
+    apiSource = "onchain + morpho-rest";
+  } else if (Object.keys(restRates).length > 0) {
+    apiSource = "onchain-irm";
+  }
 
   // 3. Morpho GraphQL enrichment for borrower positions & warnings
   let gqlMarkets = {};
