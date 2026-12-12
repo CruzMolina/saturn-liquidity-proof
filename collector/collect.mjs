@@ -4,7 +4,11 @@ import { fileURLToPath } from "node:url";
 import {
   RpcClient,
   SELECTORS,
+  MULTICALL3,
   computeAdaptiveCurveIrm,
+  encodeMulticall3Aggregate3,
+  decodeMulticall3Aggregate3,
+  calcOnchainHf,
   padUint,
   padInt,
   padAddress,
@@ -786,7 +790,7 @@ async function resolveNavFallback(rpc, blockTag) {
 }
 
 async function collectPools(rpc, sharePriceUsd, blockTag) {
-  const [susBal0, susBal1, usdBal0, usdBal1, fluidDex49, susUsdcOrcRes, usdt3PoolRes] = await Promise.all([
+  const [susBal0, susBal1, usdBal0, usdBal1, fluidDex49, susUsdcOrcRes, usdt3PoolRes, usdtRev3PoolRes] = await Promise.all([
     rpc.ethCall(ADDRESSES.CURVE_SUSDAT_USDC, SELECTORS.balances + padUint(0), blockTag),
     rpc.ethCall(ADDRESSES.CURVE_SUSDAT_USDC, SELECTORS.balances + padUint(1), blockTag),
     rpc.ethCall(ADDRESSES.CURVE_USDAT_USDC, SELECTORS.balances + padUint(0), blockTag),
@@ -794,6 +798,7 @@ async function collectPools(rpc, sharePriceUsd, blockTag) {
     collectFluidDex49(rpc, blockTag),
     rpc.tryEthCall("0x5228F1C53475EC7a7Be9099B5bC549268016461d", SELECTORS.price, blockTag),
     rpc.tryEthCall(ADDRESSES.CURVE_3POOL, SELECTORS.getDyInt + padInt(1) + padInt(2) + padUint(100_000n * 10n ** 6n), blockTag),
+    rpc.tryEthCall(ADDRESSES.CURVE_3POOL, SELECTORS.getDyInt + padInt(2) + padInt(1) + padUint(100_000n * 10n ** 6n), blockTag),
   ]);
 
   const resolvedNav = sharePriceUsd
@@ -806,6 +811,9 @@ async function collectPools(rpc, sharePriceUsd, blockTag) {
       : 0.945;
   const liveUsdtHopBps = usdt3PoolRes.ok
     ? Math.max(0, ((100_000 - toFloat(decodeUint(usdt3PoolRes.result), 6)) / 100_000) * 10000)
+    : 1;
+  const liveUsdtToUsdcHopBps = usdtRev3PoolRes.ok
+    ? Math.max(0, ((100_000 - toFloat(decodeUint(usdtRev3PoolRes.result), 6)) / 100_000) * 10000)
     : 1;
 
   const susCurveUsdc = toFloat(decodeUint(susBal0), 6);
@@ -905,6 +913,7 @@ async function collectPools(rpc, sharePriceUsd, blockTag) {
       navSource: resolvedNav.source,
       spotDiscountBps: susSpotDiscountBps,
       usdt3PoolHopBps: Number(liveUsdtHopBps.toFixed(2)),
+      usdtToUsdc3PoolHopBps: Number(liveUsdtToUsdcHopBps.toFixed(2)),
       usdcBalance: Number(susCurveUsdc.toFixed(2)),
       susdatBalanceShares: Number(susCurveShares.toFixed(2)),
       susdatBalanceUsd: Number(susCurveSusdatUsd.toFixed(2)),
@@ -929,11 +938,12 @@ async function collectPools(rpc, sharePriceUsd, blockTag) {
   };
 }
 
-async function collectMorpho(rpc, sharePriceUsd, blockTag, blockTimestamp) {
+async function collectMorpho(rpc, sharePriceUsd, blockTag, blockTimestamp, oracle = null) {
   const ids = CURATED_MORPHO_MARKETS.map((m) => m.id);
 
   // 1. Authoritative on-chain reads: IMorpho.market(id) + IMorphoOracle.price() + AdaptiveCurveIRM.rateAtTarget(id)
   const ADAPTIVE_CURVE_IRM = "0x870aC11D48B15DB9a138Cf899d20F13F79Ba00BC";
+  const SUSDAT_USDC_CONSTANT_ORACLE = "0x5228f1c53475ec7a7be9099b5bc549268016461d";
   const onchainStates = await Promise.all(
     CURATED_MORPHO_MARKETS.map(async (cfg) => {
       const [mktHex, oracleRes, rateRes] = await Promise.all([
@@ -943,6 +953,7 @@ async function collectMorpho(rpc, sharePriceUsd, blockTag, blockTimestamp) {
       ]);
       const supplyRaw = decodeUint(mktHex, 0);
       const borrowRaw = decodeUint(mktHex, 2);
+      const borrowSharesRaw = decodeUint(mktHex, 3);
       const lastUpdate = Number(decodeUint(mktHex, 4));
       const feeWad = Number(decodeUint(mktHex, 5)) / 1e18;
       const onchainRateAtTarget = rateRes.ok ? Number(decodeUint(rateRes.result)) / 1e18 : null;
@@ -959,6 +970,9 @@ async function collectMorpho(rpc, sharePriceUsd, blockTag, blockTimestamp) {
         id: cfg.id,
         supplyUsd,
         borrowUsd,
+        borrowRaw,
+        borrowSharesRaw,
+        priceDecimals,
         idleUsd,
         utilPct,
         lastUpdate,
@@ -994,12 +1008,17 @@ async function collectMorpho(rpc, sharePriceUsd, blockTag, blockTimestamp) {
         const elapsed = blockTimestamp > st.lastUpdate ? blockTimestamp - st.lastUpdate : 0;
         const irm = computeAdaptiveCurveIrm({ util: uRaw, elapsed, rateAtTargetPerSec: rateAtTarget });
         if (elapsed > 0 && st.borrowUsd > 0 && Number.isFinite(irm.avgBorrowRatePerSec) && irm.avgBorrowRatePerSec > 0) {
-          const interestUsd = st.borrowUsd * (Math.exp(irm.avgBorrowRatePerSec * elapsed) - 1);
+          const growthFactor = Math.exp(irm.avgBorrowRatePerSec * elapsed);
+          const interestUsd = st.borrowUsd * (growthFactor - 1);
           if (Number.isFinite(interestUsd) && interestUsd > 0) {
             st.borrowUsd += interestUsd;
             st.supplyUsd += interestUsd;
             st.idleUsd = Math.max(0, st.supplyUsd - st.borrowUsd);
             st.utilPct = st.supplyUsd > 0 ? (st.borrowUsd / st.supplyUsd) * 100 : 0;
+            const gScale = 1_000_000_000_000n;
+            const gScaled = BigInt(Math.ceil(growthFactor * 1e12));
+            const accruedRaw = (st.borrowRaw * gScaled + gScale - 1n) / gScale;
+            if (accruedRaw > st.borrowRaw) st.borrowRaw = accruedRaw;
           }
         }
         const u = st.utilPct / 100;
@@ -1059,6 +1078,7 @@ async function collectMorpho(rpc, sharePriceUsd, blockTag, blockTimestamp) {
         ) {
           items {
             market { marketId }
+            user { address }
             healthFactor
             state { borrowAssetsUsd collateralUsd }
           }
@@ -1079,6 +1099,8 @@ async function collectMorpho(rpc, sharePriceUsd, blockTag, blockTimestamp) {
             const borrowUsd = Number((pos?.state?.borrowAssetsUsd || 0).toFixed(2));
             if (borrowUsd < 1) continue;
             list.push({
+              // Wallet address is used transiently in memory for Multicall3 IMorpho.position() verification only; never persisted.
+              _addr: pos?.user?.address || null,
               borrowUsd,
               collateralUsd: Number((pos?.state?.collateralUsd || 0).toFixed(2)),
               healthFactor: pos?.healthFactor ? Number(Number(pos.healthFactor).toFixed(4)) : null,
@@ -1107,6 +1129,113 @@ async function collectMorpho(rpc, sharePriceUsd, blockTag, blockTimestamp) {
   const ptSusPyIndex = ptSusPyIdxRes.ok
     ? Number(toFloat(decodeUint(ptSusPyIdxRes.result), 6).toFixed(6))
     : null;
+
+  // 4. Verify all discovered borrower positions directly on-chain via ONE Multicall3.aggregate3 eth_call
+  //    (and reconstruct live shadow HFs from STRCon/USDat balances + min(primary, reference) during FeedDeviation() freezes).
+  const hfSourceByMarket = new Map();
+  try {
+    let shadowCtx = null;
+    if (onchainStates.some((oc) => !oc.oracleLive) && oracle) {
+      const p1 = oracle.primaryPriceUsd || 0;
+      const p2 = oracle.referencePriceUsd || 0;
+      const shadowStrcUsd = Math.min(p1 || Infinity, p2 || Infinity);
+      const refHighStrcUsd = Math.max(p1, p2);
+      if (Number.isFinite(shadowStrcUsd) && shadowStrcUsd > 0) {
+        const [assetHex, usdatHex, supHex] = await Promise.all([
+          rpc.ethCall(ADDRESSES.STRCON_MODULE, SELECTORS.asset, blockTag),
+          rpc.ethCall(ADDRESSES.SUSDAT, SELECTORS.usdatBalance, blockTag),
+          rpc.ethCall(ADDRESSES.SUSDAT, SELECTORS.totalSupply, blockTag),
+        ]);
+        const strconBalHex = await rpc.ethCall(
+          decodeAddress(assetHex),
+          SELECTORS.balanceOf + padAddress(ADDRESSES.SUSDAT),
+          blockTag
+        );
+        const strconBal = toFloat(decodeUint(strconBalHex), 18);
+        const usdatBal = toFloat(decodeUint(usdatHex), 6);
+        const susSupply = toFloat(decodeUint(supHex), 18);
+        if (susSupply > 0) {
+          const shadowSusNav = (strconBal * shadowStrcUsd + usdatBal) / susSupply;
+          const refHighSusNav = refHighStrcUsd > 0 ? (strconBal * refHighStrcUsd + usdatBal) / susSupply : shadowSusNav;
+          shadowCtx = { shadowSusNav, refHighSusNav };
+        }
+      }
+    }
+
+    const mcCalls = [];
+    const mcMeta = [];
+    for (let idx = 0; idx < CURATED_MORPHO_MARKETS.length; idx++) {
+      const cfg = CURATED_MORPHO_MARKETS[idx];
+      const oc = onchainStates[idx];
+      const mid = cfg.id.toLowerCase();
+      const list = positionsByMarket[mid] || [];
+      for (const p of list) {
+        if (!p._addr) continue;
+        mcCalls.push({
+          target: ADDRESSES.MORPHO,
+          allowFailure: true,
+          callData: SELECTORS.position + padBytes32(cfg.id) + padAddress(p._addr),
+        });
+        mcMeta.push({ cfg, oc, mid, pos: p });
+      }
+    }
+
+    if (mcCalls.length > 0) {
+      const mcHex = await rpc.ethCall(MULTICALL3, encodeMulticall3Aggregate3(mcCalls), blockTag);
+      const mcRes = decodeMulticall3Aggregate3(mcHex);
+      for (let i = 0; i < mcMeta.length; i++) {
+        const { cfg, oc, mid, pos } = mcMeta[i];
+        const r = mcRes[i];
+        if (!r || !r.success || r.data.length < 194) continue;
+        const borrowSharesRaw = decodeUint(r.data, 1);
+        const collateralRaw = decodeUint(r.data, 2);
+        let oraclePxRaw = oc.oracleLive && oc.oraclePriceRaw ? oc.oraclePriceRaw : 0n;
+        let kind = "onchain-multicall3";
+        if (!oc.oracleLive && shadowCtx) {
+          let shadowPriceUsd = null;
+          if (cfg.collateralKind === "sUSDat") {
+            const factor = cfg.oracleAddress.toLowerCase() === SUSDAT_USDC_CONSTANT_ORACLE ? 0.945 : 1.0;
+            shadowPriceUsd = shadowCtx.shadowSusNav * factor;
+          } else if (cfg.collateralKind === "PT-sUSDat") {
+            const pyIdx = ptSusPyIndex && ptSusPyIndex > 0 ? ptSusPyIndex : 1.06;
+            const pyCapUsd = shadowCtx.shadowSusNav / pyIdx;
+            const navRatio =
+              shadowCtx.refHighSusNav > 0 ? Math.min(1.0, shadowCtx.shadowSusNav / shadowCtx.refHighSusNav) : 1.0;
+            const ptBaseUsd = ptSusPendleTwapUsd ? Math.min(ptSusPendleTwapUsd * navRatio, pyCapUsd) : pyCapUsd;
+            shadowPriceUsd = ptBaseUsd * 0.945;
+          }
+          if (shadowPriceUsd && shadowPriceUsd > 0) {
+            oraclePxRaw = BigInt(Math.round(shadowPriceUsd * 1e12)) * 10n ** BigInt(oc.priceDecimals - 12);
+            kind = "shadow-freeze";
+          }
+        }
+        if (borrowSharesRaw === 0n) {
+          pos.borrowUsd = 0;
+          pos.healthFactor = null;
+          hfSourceByMarket.set(mid, kind);
+        } else if (oraclePxRaw > 0n && oc.borrowSharesRaw > 0n) {
+          const { debtRaw, hf } = calcOnchainHf({
+            collateralRaw,
+            borrowSharesRaw,
+            totalBorrowAssetsRaw: oc.borrowRaw,
+            totalBorrowSharesRaw: oc.borrowSharesRaw,
+            oraclePriceRaw: oraclePxRaw,
+            lltv: cfg.lltv,
+          });
+          pos.borrowUsd = Number(toFloat(debtRaw, cfg.loanDecimals).toFixed(2));
+          pos.healthFactor = Number.isFinite(hf) ? Number(hf.toFixed(4)) : null;
+          hfSourceByMarket.set(mid, kind);
+        }
+      }
+      for (const mid of Object.keys(positionsByMarket)) {
+        positionsByMarket[mid] = positionsByMarket[mid]
+          .filter((p) => p.borrowUsd >= 1)
+          .sort((a, b) => b.borrowUsd - a.borrowUsd);
+      }
+    }
+  } catch {
+    // Fall back gracefully to GraphQL positions if Multicall3 fails
+  }
 
   const markets = [];
 
@@ -1308,6 +1437,7 @@ async function collectMorpho(rpc, sharePriceUsd, blockTag, blockTimestamp) {
       largestBorrowerUsd: Number(largestBorrowUsd.toFixed(2)),
       largestBorrowerHf,
       hfBuckets,
+      hfSource: hfSourceByMarket.get(cfg.id.toLowerCase()) || (positionsVerified ? "graphql-fallback" : "unverified"),
       minHealthFactor,
       warnings: gm?.warnings || [],
       maxSingleTxClearUsd,
@@ -1358,7 +1488,7 @@ export async function collectSnapshot({ write = true } = {}) {
 
   const [pools, morphoResult] = await Promise.all([
     collectPools(rpc, vault.sharePriceUsd, blockTag),
-    collectMorpho(rpc, vault.sharePriceUsd, blockTag, blockTimestamp),
+    collectMorpho(rpc, vault.sharePriceUsd, blockTag, blockTimestamp, oracle),
   ]);
 
   const morphoMarkets = morphoResult.markets;

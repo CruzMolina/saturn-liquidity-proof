@@ -529,8 +529,11 @@ contract SaturnMorphoLiquidator {
                 })
             });
 
+            // SML-L1: Measure exact underlyingToken balance delta around Pendle Router v4 instead of trusting
+            // SY.redeem() return value (blocks malicious custom SY on Pendle's permissionless factory from sweeping residual balances)
+            uint256 underlyingBefore = IERC20(payload.underlyingToken).balanceOf(address(this));
             if (IPendleMarket(payload.pendleMarket).isExpired()) {
-                (underlyingAmount,) = IPendleRouterV4(PENDLE_ROUTER_V4).redeemPyToToken(
+                IPendleRouterV4(PENDLE_ROUTER_V4).redeemPyToToken(
                     address(this),
                     payload.pendleYt,
                     seizedPt,
@@ -538,7 +541,7 @@ contract SaturnMorphoLiquidator {
                 );
             } else {
                 IPendleRouterV4.LimitOrderData memory emptyLimit;
-                (underlyingAmount,,) = IPendleRouterV4(PENDLE_ROUTER_V4).swapExactPtForToken(
+                IPendleRouterV4(PENDLE_ROUTER_V4).swapExactPtForToken(
                     address(this),
                     payload.pendleMarket,
                     seizedPt,
@@ -546,6 +549,7 @@ contract SaturnMorphoLiquidator {
                     emptyLimit
                 );
             }
+            underlyingAmount = IERC20(payload.underlyingToken).balanceOf(address(this)) - underlyingBefore;
             if (underlyingAmount < payload.minUnderlyingOut) {
                 revert InsufficientSwapOutput(underlyingAmount, payload.minUnderlyingOut);
             }

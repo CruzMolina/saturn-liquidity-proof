@@ -11,7 +11,13 @@
 import {
   RpcClient,
   SELECTORS,
+  MULTICALL3,
+  MORPHO_VIRTUAL_ASSETS,
+  MORPHO_VIRTUAL_SHARES,
   computeAdaptiveCurveIrm,
+  encodeMulticall3Aggregate3,
+  decodeMulticall3Aggregate3,
+  calcOnchainHf,
   padUint,
   padAddress,
   padBytes32,
@@ -26,53 +32,11 @@ const WATCH_HF_THRESHOLD = Number(process.env.WATCH_HF || "1.15");
 const MAX_VERIFY_PER_MARKET = Number(process.env.MAX_VERIFY_PER_MARKET || "35");
 const MORPHO_GQL = "https://api.morpho.org/graphql";
 const ADAPTIVE_CURVE_IRM = "0x870aC11D48B15DB9a138Cf899d20F13F79Ba00BC";
-const MULTICALL3 = "0xcA11bde05977b3631167028862bE2a173976CA11";
-const MULTICALL3_AGGREGATE3_SEL = "0x82ad56cb";
-const MORPHO_VIRTUAL_ASSETS = 1n;
-const MORPHO_VIRTUAL_SHARES = 1_000_000n;
 const SUSDAT_USDC_CONSTANT_ORACLE = "0x5228f1c53475ec7a7be9099b5bc549268016461d";
 
 // Filter sub-$50 dust inside Morpho GraphQL (`5e13` shares on 6-dec loan tokens w/ 1e6 virtual share offset)
 // so 35 dust wallets can never push real whales out of `first: MAX_VERIFY_PER_MARKET`.
 const MIN_BORROW_SHARES_GQL = "50000000000000";
-
-function encodeMulticall3Aggregate3(calls) {
-  // aggregate3((address target, bool allowFailure, bytes callData)[])
-  const count = calls.length;
-  const encodedTuples = calls.map((c) => {
-    const rawHex = c.callData.replace(/^0x/, "");
-    const byteLen = rawHex.length / 2;
-    const paddedData = rawHex.padEnd(Math.ceil(rawHex.length / 64) * 64, "0");
-    return padAddress(c.target) + padUint(c.allowFailure ? 1 : 0) + padUint(96) + padUint(byteLen) + paddedData;
-  });
-  let offsetBytes = count * 32;
-  const offsets = [];
-  for (const tup of encodedTuples) {
-    offsets.push(padUint(offsetBytes));
-    offsetBytes += tup.length / 2;
-  }
-  return MULTICALL3_AGGREGATE3_SEL + padUint(32) + padUint(count) + offsets.join("") + encodedTuples.join("");
-}
-
-function decodeMulticall3Aggregate3(hexResult) {
-  const clean = hexResult.replace(/^0x/, "");
-  const arrOffsetBytes = Number(BigInt("0x" + clean.slice(0, 64)));
-  const lenStart = arrOffsetBytes * 2;
-  const count = Number(BigInt("0x" + clean.slice(lenStart, lenStart + 64)));
-  const elemBase = lenStart + 64;
-  const results = [];
-  for (let i = 0; i < count; i++) {
-    const relBytes = Number(BigInt("0x" + clean.slice(elemBase + i * 64, elemBase + (i + 1) * 64)));
-    const tupStart = elemBase + relBytes * 2;
-    const success = BigInt("0x" + clean.slice(tupStart, tupStart + 64)) !== 0n;
-    const dataRelBytes = Number(BigInt("0x" + clean.slice(tupStart + 64, tupStart + 128)));
-    const dataLenStart = tupStart + dataRelBytes * 2;
-    const byteLen = Number(BigInt("0x" + clean.slice(dataLenStart, dataLenStart + 64)));
-    const data = "0x" + clean.slice(dataLenStart + 64, dataLenStart + 64 + byteLen * 2);
-    results.push({ success, data });
-  }
-  return results;
-}
 
 async function fetchCandidateBorrowers(marketIds) {
   const query = `
@@ -151,19 +115,6 @@ function accrueBorrowAssets({ totalSupplyAssets, totalBorrowAssets, lastUpdate, 
   const growthScaled = BigInt(Math.ceil(growthFactor * 1e12));
   const accrued = (totalBorrowAssets * growthScaled + growthScale - 1n) / growthScale;
   return accrued > totalBorrowAssets ? accrued : totalBorrowAssets;
-}
-
-function calcOnchainHf({ collateralRaw, borrowSharesRaw, totalBorrowAssetsRaw, totalBorrowSharesRaw, oraclePriceRaw, lltv }) {
-  if (borrowSharesRaw === 0n || totalBorrowSharesRaw === 0n || oraclePriceRaw === 0n) {
-    return { debtRaw: 0n, hf: Infinity };
-  }
-  const shareDenom = totalBorrowSharesRaw + MORPHO_VIRTUAL_SHARES;
-  const debtRaw = (borrowSharesRaw * (totalBorrowAssetsRaw + MORPHO_VIRTUAL_ASSETS) + shareDenom - 1n) / shareDenom;
-  if (debtRaw === 0n) return { debtRaw: 0n, hf: Infinity };
-  const collatInLoanRaw = (collateralRaw * oraclePriceRaw) / 10n ** 36n;
-  const maxBorrowScaled = Number(collatInLoanRaw) * lltv;
-  const hf = maxBorrowScaled / Number(debtRaw);
-  return { debtRaw, hf };
 }
 
 async function computeShadowPricesForFreeze(rpc, oracle, blockTag) {

@@ -774,6 +774,7 @@ contract SaturnBackstopVault {
         uint256 bal = balanceOf[owner];
         // Consistent with sole-LP vesting release in withdraw(): quote against grossAssets() when sole LP
         uint256 nav = bal == totalSupply ? grossAssets() : totalAssets();
+        if (nav == 0) return 0;
         uint256 ownerAssets = (bal * (nav + VIRTUAL_ASSETS)) / (totalSupply + VIRTUAL_SHARES);
         return ownerAssets < avail ? ownerAssets : avail;
     }

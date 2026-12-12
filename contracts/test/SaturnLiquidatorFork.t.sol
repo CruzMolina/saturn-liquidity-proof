@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 pragma solidity 0.8.28;
 
-import {SaturnMorphoLiquidator, IMorpho, IERC20} from "../src/SaturnMorphoLiquidator.sol";
+import {SaturnMorphoLiquidator, IMorpho, IERC20, IPendleRouterV4} from "../src/SaturnMorphoLiquidator.sol";
 
 interface Vm {
     function record() external;
@@ -640,6 +640,41 @@ contract SaturnLiquidatorForkTest {
                 minUnderlyingOut: 0,
                 minUsdcOut: 39_000e6,
                 minLoanOut: 39_000e6,
+                minProfit: 0,
+                coinbasePaymentWei: 0,
+                maxUsdcForCoinbase: 0,
+                maxBlock: block.number,
+                recipient: SEARCHER
+            })
+        );
+    }
+
+    // ---- 19. Round-15 SML-L1: Pendle balance-delta check blocks malicious SY return-value spoofing from sweeping stranded underlying ----
+    function testPendleReturnValueSpoofingCannotSweepStrandedUnderlying() external {
+        // Seed stranded sUSDat on the liquidator contract and mock PendleRouterV4.swapExactPtForToken to return
+        // a spoofed 50,000e18 without transferring any sUSDat -> balance-delta check MUST revert InsufficientSwapOutput!
+        (, uint128 totalCollateral) = _createLiquidatablePosition(MARKET_PT_SUSDAT_USDC, 50_000e6);
+        // Transfer 50,000 sUSDat into liquidator (from public SY_SUSDAT pool on fork)
+        VM.startPrank(0x8917F8c7Feb840b5837EDC7e128123baa2f289F9);
+        IERC20(0xD166337499E176bbC38a1FBd113Ab144e5bd2Df7).transfer(address(liquidator), 50_000e18);
+        VM.stopPrank();
+
+        VM.mockCall(
+            0x888888888889758F76e7103c6CbF23ABbF58F946,
+            abi.encodeWithSelector(IPendleRouterV4.swapExactPtForToken.selector),
+            abi.encode(uint256(50_000e18), uint256(0), uint256(0))
+        );
+        VM.expectPartialRevert(SaturnMorphoLiquidator.InsufficientSwapOutput.selector);
+        liquidator.liquidate(
+            SaturnMorphoLiquidator.LiquidationParams({
+                marketId: MARKET_PT_SUSDAT_USDC,
+                borrower: BORROWER,
+                pendleMarket: PENDLE_SUSDAT_MKT,
+                seizedAssets: totalCollateral,
+                repaidShares: 0,
+                minUnderlyingOut: 1e18,
+                minUsdcOut: 0,
+                minLoanOut: 0,
                 minProfit: 0,
                 coinbasePaymentWei: 0,
                 maxUsdcForCoinbase: 0,
