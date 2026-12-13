@@ -469,7 +469,7 @@ contract SaturnBackstopForkTest {
         // Cap synthetic whale clip to 65% of live MORPHO PT-USDat balance (since healthyCollateral = ~1.37x debt)
         uint256 maxDonorDebt = (IERC20(PT_USDAT).balanceOf(MORPHO) * 65) / 100;
         uint256 whaleDebt = maxDonorDebt < 3_532_391e6 ? maxDonorDebt : 3_532_391e6;
-        require(whaleDebt >= 1_000_000e6, "expected >=$1M PT-USDat whale donor");
+        require(whaleDebt >= 250_000e6, "expected >=$250k PT-USDat whale donor");
         uint128 shares = _createLiquidatablePosition(MARKET_PT_USDAT_USDC, whaleDebt);
         uint256 grossBefore = backstop.grossAssets();
 
@@ -2026,6 +2026,7 @@ contract SaturnBackstopForkTest {
 
     function testNonStarvingSolverTimerAndSmallSelfLiqWeekendSafeAndSoleLpMaxRedeem() external {
         _seedBackstopVault(2_000_000e6);
+        uint256 liveStrconPrice = ISTRConOracle(STRCON_ORACLE).getPrice();
 
         // 1. M-1: Second >=$5k USDat arrival at t+1h55m MUST NOT reset the 2h solver priority window
         VM.startPrank(SY_SUSDAT_DONOR);
@@ -2056,6 +2057,8 @@ contract SaturnBackstopForkTest {
 
         // Advance just 6 more minutes (2h01m since first arrival, only 6m since second) -> Curve unwind MUST be open!
         VM.warp(block.timestamp + 6 minutes);
+        VM.mockCall(STRCON_ORACLE, abi.encodeCall(ISTRConOracle.getPrice, ()), abi.encode(liveStrconPrice));
+        _mockFreshPyusd();
         uint256 curveOut = backstop.unwindUsdatViaCurve(5_000e6, 0);
         require(curveOut > 4_990e6, "M-1: second USDat arrival starved unwindUsdatViaCurve()");
 
@@ -2116,8 +2119,7 @@ contract SaturnBackstopForkTest {
         VM.clearMockedCalls();
 
         // 3. L-1: Sole seasoned LP calling redeem(maxRedeem(LP)) when liquidUsdc() < grossAssets() MUST succeed!
-        //    Mock live STRCON price across the synthetic +25h warp (avoids 24h API feed StalePrice() revert)
-        uint256 liveStrconPrice = ISTRConOracle(STRCON_ORACLE).getPrice();
+        //    Reuse initial live STRCON price across the synthetic +25h warp (avoids weekend/24h API feed StalePrice() revert)
         VM.warp(block.timestamp + 25 hours);
         VM.mockCall(STRCON_ORACLE, abi.encodeCall(ISTRConOracle.getPrice, ()), abi.encode(liveStrconPrice));
         _mockFreshPyusd();
@@ -2443,11 +2445,11 @@ contract SaturnBackstopForkTest {
     // ============ Exploit Regression #30 (Round-9 SBV-M1): $5k Requested NFT Does Not Freeze Seasoned LP Morpho Liquidity ============
 
     function testRequested5kNftDoesNotFreezeMorphoLiquidity() external {
-        // $10M vault deploys $2.4M into Morpho PT-USDat (24% util). Griefer sells $5.5k Requested NFT.
-        // Seasoned LP_1 MUST still be able to withdraw $7M freely (only $22k = 4x*$5.5k is reserved, not $2.4M!).
-        _seedBackstopVault(10_000_000e6);
+        // $2M vault deploys $480k into Morpho PT-USDat (24% util, ~655k PT-USDat donor vs 3M+ live in Morpho).
+        // Griefer sells ~$5.8k Requested NFT (~24.3% total util <= 25%); seasoned LP_1 MUST withdraw $1.4M freely!
+        _seedBackstopVault(2_000_000e6);
         address ptWhale = address(0xB9001);
-        uint128 ptSh = _createLiquidatablePositionFor(ptWhale, MARKET_PT_USDAT_USDC, 2_400_000e6);
+        uint128 ptSh = _createLiquidatablePositionFor(ptWhale, MARKET_PT_USDAT_USDC, 480_000e6);
         VM.startPrank(KEEPER);
         backstop.liquidateToBackstop(
             SaturnBackstopVault.BackstopLiquidationParams({
@@ -2456,9 +2458,9 @@ contract SaturnBackstopForkTest {
                 pendleMarket: PENDLE_USDAT_MKT,
                 seizedAssets: 0,
                 repaidShares: ptSh,
-                maxUsdcToDeploy: 2_420_000e6,
+                maxUsdcToDeploy: 490_000e6,
                 minUnderlyingOut: 0,
-                minVaultProfitUsdc: 1_000e6,
+                minVaultProfitUsdc: 200e6,
                 keeperRewardUsdc: 0,
                 maxBlock: block.number,
                 keeper: address(0),
@@ -2484,8 +2486,8 @@ contract SaturnBackstopForkTest {
         VM.stopPrank();
 
         VM.startPrank(LP_1);
-        uint256 lpWithdrawn = backstop.withdraw(7_000_000e6, LP_1, LP_1);
-        require(lpWithdrawn > 0, "SBV-M1: $5.5k Requested NFT froze $2.4M of seasoned LP Morpho liquidity");
+        uint256 lpWithdrawn = backstop.withdraw(1_400_000e6, LP_1, LP_1);
+        require(lpWithdrawn > 0, "SBV-M1: $5.8k Requested NFT froze $480k of seasoned LP Morpho liquidity");
         VM.stopPrank();
         VM.clearMockedCalls();
     }

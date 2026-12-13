@@ -78,16 +78,30 @@ jobs:
           else
             RPCS=(
               "https://ethereum-rpc.publicnode.com"
-              "https://1rpc.io/eth"
-              "https://eth.llamarpc.com"
+              "https://mainnet.gateway.tenderly.co"
+              "https://rpc.mevblocker.io"
+              "https://ethereum.public.blockpi.network/v1/rpc/public"
               "https://eth.drpc.org"
             )
           fi
           for url in "${RPCS[@]}"; do
             echo "Trying fork RPC: $url"
-            if forge test --fork-url "$url" --threads 2 --fork-retries 4 --fork-retry-backoff 2000 -vv; then
+            LOG_FILE="$(mktemp)"
+            set +e
+            forge test --fork-url "$url" --threads 2 --fork-retries 4 --fork-retry-backoff 2000 -vv 2>&1 | tee "$LOG_FILE"
+            STATUS=${PIPESTATUS[0]}
+            set -e
+            if [ "$STATUS" -eq 0 ]; then
+              rm -f "$LOG_FILE"
               exit 0
             fi
-            echo "RPC failed or rate-limited ($url), trying next..."
+            if grep -Eq "HTTP error|Failed to send/recv|database error|Max retries exceeded|connection refused|timed out|502 Bad Gateway|503 Service|429 Too Many" "$LOG_FILE"; then
+              echo "RPC transport/rate-limit failure ($url), trying next..."
+              rm -f "$LOG_FILE"
+              continue
+            fi
+            echo "Deterministic Solidity test failure on $url (not an RPC error); stopping immediately."
+            rm -f "$LOG_FILE"
+            exit "$STATUS"
           done
           exit 1

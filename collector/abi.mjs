@@ -3,10 +3,10 @@
 const DEFAULT_RPCS = [
   process.env.ETH_RPC_URL,
   "https://ethereum-rpc.publicnode.com",
-  "https://1rpc.io/eth",
-  "https://eth.llamarpc.com",
+  "https://mainnet.gateway.tenderly.co",
+  "https://rpc.mevblocker.io",
+  "https://ethereum.public.blockpi.network/v1/rpc/public",
   "https://eth.drpc.org",
-  "https://rpc.ankr.com/eth",
 ].filter(Boolean);
 
 // Exact Morpho AdaptiveCurveIRM average-rate + end-rate integration over elapsed seconds
