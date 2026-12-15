@@ -594,30 +594,102 @@ contract SaturnLiquidatorForkTest {
         require(remShares == 0 && seized > 0 && repaid >= 39_900e6 && profit > 100e6, "SML-L1 debt clamping failed");
     }
 
-    // ---- 17. Round-13 SML-L1: Heavy front-run where scaledGross <= maxUsdcForCoinbase reverts instead of truncating minLoanOut to 0 ----
-    function testCoinbaseBudgetExceedingClampedMinLoanOutReverts() external {
-        // Position has $5k debt; searcher requested 200x ($1M) with $10k coinbase budget and $990k minLoanOut.
-        // Scaled gross (~$5k) <= maxUsdcForCoinbase ($10k) -> MUST revert InsufficientSwapOutput instead of setting minLoanOut=0!
-        (, uint128 totalCollateral) = _createLiquidatablePosition(MARKET_SUSDAT_USDT, 5_000e6);
+    // ---- 17. Round-16 Partial Front-Run Coinbase Tip Scaling & Dust Rejection ----
+    function testPartialFrontRunScalesCoinbaseTipAndRejectsDustTip() external {
+        // 1. 50% partial front-run with builder tip: coinbasePaymentWei and maxUsdcForCoinbase scale proportionally
+        //    so the partial fill still executes cleanly and pays ~50% of the bid tip to block.coinbase.
+        (uint128 shares, uint128 totalCollateral) = _createLiquidatablePosition(MARKET_SUSDAT_USDC, 50_000e6);
+        uint256 tipBefore = block.coinbase.balance;
+        uint256 bidTip = 0.004 ether;
 
+        (uint256 seized, uint256 repaid, uint256 profit) = liquidator.liquidate(
+            SaturnMorphoLiquidator.LiquidationParams({
+                marketId: MARKET_SUSDAT_USDC,
+                borrower: BORROWER,
+                pendleMarket: address(0),
+                seizedAssets: 0,
+                repaidShares: uint256(shares) * 2, // 50% front-run -> scaleNum/scaleDen = 0.5
+                minUnderlyingOut: 0,
+                minUsdcOut: 95_000e6,
+                minLoanOut: 95_000e6,
+                minProfit: 100e6,
+                coinbasePaymentWei: bidTip,
+                maxUsdcForCoinbase: 100e6,
+                maxBlock: block.number,
+                recipient: SEARCHER
+            })
+        );
+        uint256 tipPaid = block.coinbase.balance - tipBefore;
+        require(seized > 0 && repaid > 0 && profit >= 100e6, "50% clamped liquidation with tip failed");
+        require(tipPaid == bidTip / 2, "coinbasePaymentWei did not scale proportionally on 50% front-run");
+
+        // 2. Extreme front-run where scaled coinbase budget truncates to 0 MUST revert InsufficientSwapOutput.
+        (, totalCollateral) = _createLiquidatablePosition(MARKET_SUSDAT_USDT, 5_000e6);
         VM.expectPartialRevert(SaturnMorphoLiquidator.InsufficientSwapOutput.selector);
         liquidator.liquidate(
             SaturnMorphoLiquidator.LiquidationParams({
                 marketId: MARKET_SUSDAT_USDT,
                 borrower: BORROWER,
                 pendleMarket: address(0),
-                seizedAssets: uint256(totalCollateral) * 200,
+                seizedAssets: uint256(totalCollateral) * 1_000_000,
                 repaidShares: 0,
                 minUnderlyingOut: 0,
                 minUsdcOut: 0,
                 minLoanOut: 990_000e6,
                 minProfit: 0,
                 coinbasePaymentWei: 0.01 ether,
-                maxUsdcForCoinbase: 10_000e6,
+                maxUsdcForCoinbase: 10_000, // scales to 0 under 1e6x clamp
                 maxBlock: block.number,
                 recipient: SEARCHER
             })
         );
+    }
+
+    // ---- 18. Round-16 SML-L1: 1-wei toAssetsDown boundary in repaidShares mode succeeds without Panic(0x11) ----
+    function testRepaidSharesToAssetsDownBoundaryNoPanicUnderflow() external {
+        (uint128 borrowShares,) = _createLiquidatablePosition(MARKET_SUSDAT_USDC, 40_000e6);
+        IMorpho.MarketParams memory mp = IMorpho(MORPHO).idToMarketParams(MARKET_SUSDAT_USDC);
+        IMorpho(MORPHO).accrueInterest(mp);
+        (,, uint128 totBorrowAssets, uint128 totBorrowShares,,) = IMorpho(MORPHO).market(MARKET_SUSDAT_USDC);
+        uint256 oraclePx = IMorphoOracle(mp.oracle).price();
+        uint256 lifDenom = 1e18 - ((0.3e18 * (1e18 - mp.lltv)) / 1e18);
+        uint256 lif = 1e36 / lifDenom;
+        if (lif > 1.15e18) lif = 1.15e18;
+        uint256 shareDenom = uint256(totBorrowShares) + 1e6;
+
+        // Compute exact Morpho Blue seizedAssets (toAssetsDown) vs toAssetsUp bound
+        uint256 debtDown = (uint256(borrowShares) * (uint256(totBorrowAssets) + 1)) / shareDenom;
+        uint256 debtUp = ((uint256(borrowShares) * (uint256(totBorrowAssets) + 1)) + shareDenom - 1) / shareDenom;
+        uint256 seizedDown = (((debtDown * lif) / 1e18) * 1e36) / oraclePx;
+        uint256 seizedUp = (((debtUp * lif) / 1e18) * 1e36) / oraclePx;
+        require(seizedUp > seizedDown + 1, "expected strict [seizedDown, seizedUp) gap");
+
+        // Place reported liveCollateral strictly inside [seizedDown, seizedUp):
+        // old toAssetsUp logic falsely switched to seizedAssets = seizedDown + 1 -> Morpho Panic(0x11);
+        // fixed toAssetsDown logic stays in repaidShares mode and succeeds cleanly!
+        VM.mockCall(
+            MORPHO,
+            abi.encodeCall(IMorpho.position, (MARKET_SUSDAT_USDC, BORROWER)),
+            abi.encode(uint256(0), borrowShares, uint128(seizedDown + 1))
+        );
+        (uint256 seized, uint256 repaid, uint256 profit) = liquidator.liquidate(
+            SaturnMorphoLiquidator.LiquidationParams({
+                marketId: MARKET_SUSDAT_USDC,
+                borrower: BORROWER,
+                pendleMarket: address(0),
+                seizedAssets: 0,
+                repaidShares: borrowShares,
+                minUnderlyingOut: 0,
+                minUsdcOut: 38_000e6,
+                minLoanOut: 38_000e6,
+                minProfit: 100e6,
+                coinbasePaymentWei: 0,
+                maxUsdcForCoinbase: 0,
+                maxBlock: block.number,
+                recipient: SEARCHER
+            })
+        );
+        require(seized == seizedDown && repaid > 0 && profit >= 100e6, "SML-L1: exact seizedDown mismatch");
     }
 
     // ---- 18. Round-14 SML-L2: Severe bad-debt dust in repaidShares mode reverts NothingToLiquidate instead of zeroing slippage floors ----

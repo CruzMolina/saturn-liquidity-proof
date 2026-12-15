@@ -23,7 +23,7 @@ import {
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const OUT_PATH = path.resolve(__dirname, "../public/snapshot.json");
 const HISTORY_PATH = path.resolve(__dirname, "../public/history.jsonl");
-const MAX_HISTORY_ENTRIES = 720; // ~90 days at 3h cadence
+const MAX_HISTORY_ENTRIES = 720; // ~180 days at 6h UTC buckets
 
 export const ADDRESSES = {
   MORPHO: "0xBBBBBbbBBb9cC5e90e3b3Af64bdAF62C37EEFFCb",
@@ -1069,9 +1069,10 @@ async function collectMorpho(rpc, sharePriceUsd, blockTag, blockTimestamp, oracl
 
   try {
     const qPositions = `
-      query($key: String!) {
+      query($key: String!, $skip: Int!) {
         marketPositions(
           first: 200,
+          skip: $skip,
           where: { chainId_in: [1], marketUniqueKey_in: [$key], borrowShares_gte: 1 }
           orderBy: BorrowShares
           orderDirection: Desc
@@ -1088,24 +1089,33 @@ async function collectMorpho(rpc, sharePriceUsd, blockTag, blockTimestamp, oracl
     await Promise.all(
       ids.map(async (id) => {
         try {
-          const pRes = await fetchJson("https://api.morpho.org/graphql", {
-            method: "POST",
-            body: JSON.stringify({ query: qPositions, variables: { key: id } }),
-          });
-          if (pRes?.errors?.length || !pRes?.data?.marketPositions) return;
           const mid = id.toLowerCase();
           const list = [];
-          for (const pos of pRes?.data?.marketPositions?.items || []) {
-            const borrowUsd = Number((pos?.state?.borrowAssetsUsd || 0).toFixed(2));
-            if (borrowUsd < 1) continue;
-            list.push({
-              // Wallet address is used transiently in memory for Multicall3 IMorpho.position() verification only; never persisted.
-              _addr: pos?.user?.address || null,
-              borrowUsd,
-              collateralUsd: Number((pos?.state?.collateralUsd || 0).toFixed(2)),
-              healthFactor: pos?.healthFactor ? Number(Number(pos.healthFactor).toFixed(4)) : null,
+          let okAll = true;
+          for (let page = 0; page < 5; page++) {
+            const pRes = await fetchJson("https://api.morpho.org/graphql", {
+              method: "POST",
+              body: JSON.stringify({ query: qPositions, variables: { key: id, skip: page * 200 } }),
             });
+            if (pRes?.errors?.length || !pRes?.data?.marketPositions) {
+              okAll = false;
+              break;
+            }
+            const items = pRes?.data?.marketPositions?.items || [];
+            for (const pos of items) {
+              const borrowUsd = Number((pos?.state?.borrowAssetsUsd || 0).toFixed(2));
+              if (borrowUsd < 1) continue;
+              list.push({
+                // Wallet address is used transiently in memory for Multicall3 IMorpho.position() verification only; never persisted.
+                _addr: pos?.user?.address || null,
+                borrowUsd,
+                collateralUsd: Number((pos?.state?.collateralUsd || 0).toFixed(2)),
+                healthFactor: pos?.healthFactor ? Number(Number(pos.healthFactor).toFixed(4)) : null,
+              });
+            }
+            if (items.length < 200) break;
           }
+          if (!okAll) return;
           list.sort((a, b) => b.borrowUsd - a.borrowUsd);
           positionsByMarket[mid] = list;
           verifiedPositions.add(mid);
@@ -1502,10 +1512,6 @@ export async function collectSnapshot({ write = true } = {}) {
 
   const pendleSusdat = pendle.find((p) => p.name === "sUSDat");
   const ptSusdatMarket = ptSusdatMorpho[0];
-  const organicCarrySpreadBps =
-    pendleSusdat && ptSusdatMarket && ptSusdatMarket.borrowApyPct !== null
-      ? Number(((pendleSusdat.impliedApyPct - ptSusdatMarket.borrowApyPct) * 100).toFixed(0))
-      : null;
 
   const snapshot = {
     meta: {
@@ -1535,7 +1541,6 @@ export async function collectSnapshot({ write = true } = {}) {
       maxCurveClearUsdtMarketUsd: usdtMkt?.maxSingleTxClearUsd ?? null,
       maxCurveClearPtSusdatUsdcUsd: ptSusdatMarket?.maxSingleTxClearUsd ?? null,
       maxCurveClearPtUsdatUsdcUsd: ptUsdatUsdcMkt?.maxSingleTxClearUsd ?? null,
-      organicCarrySpreadBps,
       pendleSusdatImpliedApyPct: pendleSusdat?.impliedApyPct ?? null,
     },
     oracle,

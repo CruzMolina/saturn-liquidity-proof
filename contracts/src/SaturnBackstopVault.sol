@@ -444,21 +444,40 @@ contract SaturnBackstopVault {
         (v,) = _staticUint(CURVE_USDAT_USDC, abi.encodeCall(ICurve3PoolQuote.price_oracle, (0)), false);
     }
 
-    function _chainlinkLatest(address feed) internal view returns (int256 ans, uint256 upd) {
-        (, ans,, upd,) = IChainlinkFeed(feed).latestRoundData();
+    function _chainlinkLatest(address feed) internal view returns (bool ok, int256 ans, uint256 upd) {
+        bytes memory ret;
+        (ok, ret) = feed.staticcall(abi.encodeCall(IChainlinkFeed.latestRoundData, ()));
+        if (ok && ret.length >= 160) {
+            (, ans,, upd,) = abi.decode(ret, (uint80, int256, uint256, uint256, uint80));
+        } else {
+            ok = false;
+        }
     }
 
-    function _usdatPriceGuard() internal view returns (uint256 px, uint256 ema) {
-        ema = _usdatEma();
-        px = ema;
+    function _pyusdFresh() internal view returns (bool fresh, uint256 pyPx) {
+        (bool ok, int256 pyAns, uint256 pyUpd) = _chainlinkLatest(CHAINLINK_PYUSD_USD);
+        if (ok && pyAns > 0 && block.timestamp <= pyUpd + 26 hours) {
+            return (true, uint256(pyAns) * 1e10);
+        }
+    }
+
+    function _usdatNavPrice() internal view returns (uint256 px) {
+        px = _usdatEma();
+        (bool fresh, uint256 pyPx) = _pyusdFresh();
+        if (fresh && pyPx < px) px = pyPx;
+    }
+
+    function _usdatPriceGuard() internal view returns (uint256 px, uint256 navPx) {
+        navPx = _usdatEma();
+        px = navPx;
         (uint256 lp,) = _staticUint(CURVE_USDAT_USDC, abi.encodeCall(ICurve3PoolQuote.last_price, (0)), false);
         if (lp < px) px = lp;
         (uint256 spRaw,) = _staticUint(CURVE_USDAT_USDC, abi.encodeCall(ICurve3PoolQuote.get_dy, (1, 0, 1_000e6)), false);
         uint256 sp = spRaw * 1e9;
         if (sp < px) px = sp;
-        (int256 pyAns, uint256 pyUpd) = _chainlinkLatest(CHAINLINK_PYUSD_USD);
-        if (pyAns <= 0 || block.timestamp > pyUpd + 26 hours) return (0, ema);
-        uint256 pyPx = uint256(pyAns) * 1e10;
+        (bool fresh, uint256 pyPx) = _pyusdFresh();
+        if (!fresh) return (0, navPx);
+        if (pyPx < navPx) navPx = pyPx;
         if (pyPx < px) px = pyPx;
     }
 
@@ -516,7 +535,7 @@ contract SaturnBackstopVault {
     function _usdatOnlyNav() internal view returns (uint256) {
         (uint256 ptUsdVal,) = _ptValueUsdat(trackedPtUsdat, PT_USDAT_USDC_ORACLE, trackedPtUsdat < MIN_PT_REMAINDER);
         uint256 usdatPart = trackedUsdat + ptUsdVal;
-        return liquidUsdc() + trackedUsdt + (usdatPart != 0 ? _scaleUsdat(usdatPart, _usdatEma()) : 0);
+        return liquidUsdc() + trackedUsdt + (usdatPart != 0 ? _scaleUsdat(usdatPart, _usdatNavPrice()) : 0);
     }
 
     function _snapshotNav(bool includeStrc) internal view returns (uint256) {
@@ -639,7 +658,7 @@ contract SaturnBackstopVault {
             spotSusdat += _min(cancelledSusdat, _uncounted(SUSDAT, spotSusdat));
         }
         uint256 totalSusdat = pendingShares + spotSusdat;
-        uint256 ema = (usdatTotal != 0 || totalSusdat != 0 || trackedPtSusdat != 0) ? _usdatEma() : 1e18;
+        uint256 ema = (usdatTotal != 0 || totalSusdat != 0 || trackedPtSusdat != 0) ? _usdatNavPrice() : 1e18;
 
         // Enforce one shared combined 5 bps materiality cap across all STRC-oracle buckets (PT-sUSDat + pending + spot)
         // Base denominator includes all STRC-independent assets (USDC + USDT + USDat + PT-USDat + Processed NFTs)
@@ -668,8 +687,9 @@ contract SaturnBackstopVault {
         if (ieReqSh != 0 || ieUsdatRaw != 0 || ieUnclaimedUsdat != 0) {
             uint256 unpricedReq = ieReqSh > iePricedShares ? ieReqSh - iePricedShares : 0;
             uint256 cappedReqSh = unpricedReq < totalSusdat ? unpricedReq : totalSusdat;
-            uint256 ieReqUsd =
-                totalSusdat != 0 ? _scaleUsdat((susVal * cappedReqSh) / totalSusdat, ema) : 0;
+            uint256 rawReqUsd =
+                susFb ? (cappedReqSh / 1e12) : (totalSusdat != 0 ? (susVal * cappedReqSh) / totalSusdat : 0);
+            uint256 ieReqUsd = _scaleUsdat(rawReqUsd, ema);
             uint256 cappedUsdat = ieUsdatRaw < trackedUsdat ? ieUsdatRaw : trackedUsdat;
             uint256 ieUsdatUsd = _scaleUsdat(cappedUsdat + ieUnclaimedUsdat, ema);
             uint256 reqMin = (ieReqUsd * BPS) / MAX_REQUESTED_WITHDRAW_UTIL_BPS;
@@ -690,10 +710,10 @@ contract SaturnBackstopVault {
         view
         returns (uint256)
     {
-        (int256 twapPrice,) = _chainlinkLatest(PENDLE_SUSDAT_TWAP_ORACLE);
+        (bool ok, int256 twapPrice,) = _chainlinkLatest(PENDLE_SUSDAT_TWAP_ORACLE);
         (uint256 feeBps,) = _staticUint(SUSDAT, abi.encodeCall(IStakedUSDatVault.redemptionFeeBps, ()), false);
         uint256 totalBps = feeBps + extraSlipBps;
-        if (twapPrice <= 0 || totalBps >= BPS) {
+        if (!ok || twapPrice <= 0 || totalBps >= BPS) {
             if (revertOnInvalid) revert InsufficientOutput(0, 1);
             return 0;
         }
@@ -1468,7 +1488,7 @@ contract SaturnBackstopVault {
         if (ie != 0) {
             instantExitUsdat = ie > usdatAmount ? ie - usdatAmount : 0;
         }
-        uint256 usdatVal = _scaleUsdat(usdatAmount, _usdatEma());
+        uint256 usdatVal = _scaleUsdat(usdatAmount, _usdatNavPrice());
         if (usdcReceived > usdatVal) {
             _addVestingProfit(usdcReceived - usdatVal);
         } else if (usdatVal > usdcReceived) {

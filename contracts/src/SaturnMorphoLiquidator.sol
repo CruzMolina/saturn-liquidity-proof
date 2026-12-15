@@ -368,7 +368,7 @@ contract SaturnMorphoLiquidator {
 
         (uint256 clampedSeized, uint256 clampedRepaid, uint256 scaleNum, uint256 scaleDen) = _clampOrder(params, mp);
         uint256 startingLoanBal = IERC20(mp.loanToken).balanceOf(address(this));
-        bytes memory encoded =
+        (bytes memory encoded, uint256 effCoinbaseWei) =
             _encodeCallback(params, mp, underlyingToken, pendleYt, scaleNum, scaleDen, startingLoanBal);
         expectedCallbackHash = keccak256(encoded);
 
@@ -397,7 +397,7 @@ contract SaturnMorphoLiquidator {
             mp.loanToken,
             seizedCollateral,
             repaidAssets,
-            params.coinbasePaymentWei,
+            effCoinbaseWei,
             profit
         );
         locked = 0;
@@ -411,17 +411,21 @@ contract SaturnMorphoLiquidator {
         uint256 scaleNum,
         uint256 scaleDen,
         uint256 startingLoanBal
-    ) internal view returns (bytes memory) {
+    ) internal view returns (bytes memory encoded, uint256 effCoinbaseWei) {
         uint256 effMinLoanOut = params.minLoanOut;
+        effCoinbaseWei = params.coinbasePaymentWei;
+        uint256 effMaxUsdcForCoinbase = params.maxUsdcForCoinbase;
         if (scaleNum < scaleDen) {
+            effMinLoanOut = (params.minLoanOut * scaleNum) / scaleDen;
+            if (params.minLoanOut != 0 && effMinLoanOut == 0) {
+                revert InsufficientSwapOutput(0, 1);
+            }
             if (params.coinbasePaymentWei != 0) {
-                uint256 scaledGross = ((params.minLoanOut + params.maxUsdcForCoinbase) * scaleNum) / scaleDen;
-                if (params.minLoanOut != 0 && scaledGross <= params.maxUsdcForCoinbase) {
-                    revert InsufficientSwapOutput(scaledGross, params.maxUsdcForCoinbase + 1);
+                effCoinbaseWei = (params.coinbasePaymentWei * scaleNum) / scaleDen;
+                effMaxUsdcForCoinbase = (params.maxUsdcForCoinbase * scaleNum) / scaleDen;
+                if (effCoinbaseWei == 0 || effMaxUsdcForCoinbase == 0) {
+                    revert InsufficientSwapOutput(effMaxUsdcForCoinbase, 1);
                 }
-                effMinLoanOut = scaledGross > params.maxUsdcForCoinbase ? scaledGross - params.maxUsdcForCoinbase : 0;
-            } else {
-                effMinLoanOut = (params.minLoanOut * scaleNum) / scaleDen;
             }
         }
         CallbackPayload memory payload = CallbackPayload({
@@ -436,12 +440,12 @@ contract SaturnMorphoLiquidator {
             // Keep `minProfit` unscaled as an absolute gas/profit floor so a tiny front-run residual
             // can never truncate the profit check toward 0 and execute at a net gas loss.
             minProfit: params.minProfit,
-            coinbasePaymentWei: params.coinbasePaymentWei,
-            maxUsdcForCoinbase: params.maxUsdcForCoinbase,
+            coinbasePaymentWei: effCoinbaseWei,
+            maxUsdcForCoinbase: effMaxUsdcForCoinbase,
             startingCollateralBalance: IERC20(mp.collateralToken).balanceOf(address(this)),
             startingLoanBalance: startingLoanBal
         });
-        return abi.encode(payload);
+        encoded = abi.encode(payload);
     }
 
     /// @dev On-chain chunk clamping + SML-L1 debt-aware clamping: prevents reverts when a partial
@@ -471,24 +475,15 @@ contract SaturnMorphoLiquidator {
             uint256 maxDebtAssets = (uint256(liveBorrowShares) * (uint256(totBorrowAssets) + 1)) / shareDenom;
             uint256 maxSeizable = oraclePx != 0 ? (((maxDebtAssets * lif) / 1e18) * 1e36) / oraclePx : clampedSeized;
             if (maxSeizable == 0) revert NothingToLiquidate();
-            if (clampedSeized > maxSeizable && maxSeizable < liveCollateral) {
-                // Match Morpho Blue's repaidShares->toAssetsUp rounding so switching to repaidShares never underflows collateral
-                uint256 maxDebtUp =
-                    ((uint256(liveBorrowShares) * (uint256(totBorrowAssets) + 1)) + shareDenom - 1) / shareDenom;
-                uint256 maxSeizableUp =
-                    oraclePx != 0 ? (((maxDebtUp * lif) / 1e18) * 1e36) / oraclePx : clampedSeized;
-                if (maxSeizableUp <= liveCollateral) {
-                    clampedSeized = 0;
-                    clampedRepaid = liveBorrowShares;
-                } else {
-                    clampedSeized = maxSeizable;
-                }
+            if (clampedSeized > maxSeizable && maxSeizable <= liveCollateral) {
+                // Match Morpho Blue's repaidShares->toAssetsDown rounding for seizedAssets
+                clampedSeized = 0;
+                clampedRepaid = liveBorrowShares;
                 scaleNum = maxSeizable;
             }
         } else if (clampedRepaid != 0 && oraclePx != 0) {
-            // SML-L1/L2: Match Morpho Blue's toAssetsUp rounding & guard against scaleNum == 0 dust zeroing slippage floors
-            uint256 estDebtAssets =
-                ((clampedRepaid * (uint256(totBorrowAssets) + 1)) + shareDenom - 1) / shareDenom;
+            // SML-L1/L2: Match Morpho Blue's toAssetsDown rounding & guard against scaleNum == 0 dust zeroing slippage floors
+            uint256 estDebtAssets = (clampedRepaid * (uint256(totBorrowAssets) + 1)) / shareDenom;
             uint256 estSeized = (((estDebtAssets * lif) / 1e18) * 1e36) / oraclePx;
             if (estSeized > liveCollateral) {
                 scaleNum = (clampedRepaid * liveCollateral) / estSeized;
@@ -602,8 +597,9 @@ contract SaturnMorphoLiquidator {
             ICurve3Pool(CURVE_3POOL).exchange(1, 2, usdcRemaining, payload.minLoanOut);
             loanReceived = IERC20(USDT).balanceOf(address(this)) - usdtBefore;
         } else if (payload.loanToken == AUSD) {
+            uint256 ausdBefore = IERC20(AUSD).balanceOf(address(this));
             USDC.safeApprove(UNISWAP_ROUTER, usdcRemaining);
-            loanReceived = IUniswapSwapRouter02(UNISWAP_ROUTER).exactInputSingle(
+            IUniswapSwapRouter02(UNISWAP_ROUTER).exactInputSingle(
                 IUniswapSwapRouter02.ExactInputSingleParams({
                     tokenIn: USDC,
                     tokenOut: AUSD,
@@ -614,6 +610,7 @@ contract SaturnMorphoLiquidator {
                     sqrtPriceLimitX96: 0
                 })
             );
+            loanReceived = IERC20(AUSD).balanceOf(address(this)) - ausdBefore;
         }
 
         if (loanReceived < payload.minLoanOut) {

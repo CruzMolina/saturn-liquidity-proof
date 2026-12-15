@@ -3057,6 +3057,88 @@ contract SaturnBackstopForkTest {
         require(out > 1_999_000e6 && backstop.totalSupply() == 0, "SBV-L1: sole-LP full redeem failed with zero vesting");
     }
 
+    // ============ Exploit Regression #39 (Round-16 SBV-M1 & SBV-L1): Chainlink PYUSD NAV Mark-Down & Weekend IE Reserve Floor ============
+
+    function testPyusdDepegMarksNavDownAndWeekendSoftFailPreservesIeFloor() external {
+        // 1. SBV-M1: Two seasoned LPs ($500k each); vault holds ~$20k trackedUsdat (from Processed NFT claim).
+        //    When Chainlink PYUSD/USD drops to $0.90 while Curve EMA still lags at $1.00, grossAssets() MUST mark
+        //    down trackedUsdat immediately (blocking EMA-lag bank-run extraction), while a Chainlink revert soft-fails
+        //    cleanly so LP withdrawals stay live (and new deployments still fail closed).
+        _seedBackstopVault(500_000e6);
+        address lp2 = address(0x5A702222);
+        VM.startPrank(AAVE_USDC_POOL);
+        _safeTransfer(USDC, lp2, 500_000e6);
+        VM.stopPrank();
+        VM.startPrank(lp2);
+        IERC20(USDC).approve(address(backstop), 500_000e6);
+        backstop.deposit(500_000e6, lp2);
+        VM.stopPrank();
+
+        VM.startPrank(SY_SUSDAT_DONOR);
+        IERC20(SUSDAT).transfer(QUEUE_SELLER, 20_000e18);
+        VM.stopPrank();
+        VM.startPrank(QUEUE_SELLER);
+        uint256 tid = IStakedUSDatVault(SUSDAT).requestRedeem(20_000e18, 0);
+        VM.stopPrank();
+        _processQueueTokenOnFork(tid);
+        VM.startPrank(QUEUE_SELLER);
+        (bool okApp,) = WITHDRAWAL_QUEUE.call(abi.encodeWithSignature("approve(address,uint256)", address(backstop), tid));
+        require(okApp, "approve failed");
+        backstop.buyQueuedNft(tid, 0);
+        VM.stopPrank();
+        uint256 claimedUsdat = backstop.instantExitUsdat();
+        require(claimedUsdat > 15_000e6, "expected claimed USDat");
+
+        VM.warp(block.timestamp + 25 hours);
+        _mockFreshPyusd();
+        uint256 navAtPar = backstop.grossAssets();
+
+        // Mock PYUSD depeg to $0.90 on Chainlink while Curve EMA lags at $1.00
+        VM.mockCall(
+            CHAINLINK_PYUSD_USD,
+            abi.encodeWithSignature("latestRoundData()"),
+            abi.encode(uint80(1), int256(0.90e8), block.timestamp, block.timestamp, uint80(1))
+        );
+        uint256 navAtDepeg = backstop.grossAssets();
+        uint256 expectedDrop = claimedUsdat / 10;
+        require(navAtPar > navAtDepeg + (expectedDrop * 9) / 10, "SBV-M1: Chainlink PYUSD depeg did not mark down grossAssets()");
+
+        // Verify Chainlink revert soft-fails cleanly in grossAssets() so LP withdrawals never brick
+        VM.mockCallRevert(CHAINLINK_PYUSD_USD, abi.encodeWithSignature("latestRoundData()"), bytes("feed down"));
+        uint256 navOnOutage = backstop.grossAssets();
+        require(navOnOutage + 1e6 >= navAtPar, "SBV-M1: Chainlink outage bricked or collapsed grossAssets()");
+        VM.clearMockedCalls();
+
+        // 2. SBV-L1: Seed vault to $20M so 5 bps strcDustCap (~$10k) exceeds an 8,000 sUSDat Requested NFT.
+        //    During a weekend STRConPriceOracle freeze (previewRedeem reverts -> susFb = true), the 35% instant-exit
+        //    reserve floor MUST remain active instead of collapsing to $0!
+        _mockFreshPyusd();
+        _seedBackstopVault(19_000_000e6);
+        VM.startPrank(SY_SUSDAT_DONOR);
+        IERC20(SUSDAT).transfer(QUEUE_SELLER, 8_000e18);
+        VM.stopPrank();
+        VM.startPrank(QUEUE_SELLER);
+        uint256 reqTid = IStakedUSDatVault(SUSDAT).requestRedeem(8_000e18, 0);
+        (bool okApp2,) =
+            WITHDRAWAL_QUEUE.call(abi.encodeWithSignature("approve(address,uint256)", address(backstop), reqTid));
+        require(okApp2, "approve req failed");
+        backstop.buyQueuedNft(reqTid, 0);
+        VM.stopPrank();
+
+        VM.warp(block.timestamp + 25 hours);
+        _mockFreshPyusd();
+        uint256 liqBeforeFreeze = backstop.liquidUsdc();
+        VM.mockCallRevert(
+            SUSDAT,
+            abi.encodeWithSignature("previewRedeem(uint256)"),
+            bytes("FeedDeviation()")
+        );
+        uint256 maxOutFrozen = backstop.maxWithdraw(LP_1);
+        // 35% reserve floor on 8,000 sUSDat (~$8k / 0.35 = ~$22,857) + $18k instantExitUsdat -> maxWithdraw MUST reserve >$20k
+        require(maxOutFrozen + 20_000e6 <= liqBeforeFreeze, "SBV-L1: weekend soft-fail collapsed 35% IE reserve floor");
+        VM.clearMockedCalls();
+    }
+
     // ============ Proof 39: Basic Safety Reverts ============
 
     function testBackstopSafetyReverts() external {

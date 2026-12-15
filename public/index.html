@@ -225,16 +225,18 @@
         <div class="logo">S</div>
         <div>
           <h1>Saturn Market Structure &amp; Risk Monitor</h1>
-          <div class="sub" id="hdr-sub">Scheduled 3h Ethereum snapshot (6h UTC ledger) · verifiable exit depth, per-market Morpho liquidation proof &amp; oracle telemetry</div>
+          <div class="sub" id="hdr-sub">Scheduled hourly Ethereum snapshot (6h UTC ledger) · verifiable exit depth, per-market Morpho liquidation proof &amp; oracle telemetry</div>
         </div>
       </div>
       <div class="meta-bar">
         <span class="pill" id="pill-block">Block #—</span>
         <span class="pill" id="pill-oracle"><span class="dot" id="dot-oracle"></span><span id="txt-oracle">Loading...</span></span>
         <button class="btn" id="btn-refresh" onclick="refreshLive()" style="display:none;">↻ Refresh Live</button>
-        <a class="pill" id="link-actions" href="https://github.com/CruzMolina/saturn-liquidity-proof/actions/workflows/daily-proof.yml" target="_blank" rel="noopener noreferrer" style="display:none; color:var(--text);">⏱ 3h Actions Snapshot ↗</a>
+        <a class="pill" id="link-actions" href="https://github.com/CruzMolina/saturn-liquidity-proof/actions/workflows/daily-proof.yml" target="_blank" rel="noopener noreferrer" style="display:none; color:var(--text);">⏱ Hourly Actions Snapshot ↗</a>
       </div>
     </div>
+
+    <div class="warn-banner amber" id="stale-banner" style="display:none; margin-bottom:14px;"></div>
 
     <!-- Top KPIs -->
     <div class="kpi-grid">
@@ -269,10 +271,10 @@
     <div class="section card">
       <div class="section-head">
         <div>
-          <h2>1. Morpho Curator Market &amp; Exit Depth Matrix (All 5 Primary Markets Quoted)</h2>
+          <h2 id="sec1-title">1. Morpho Curator Market &amp; Exit Depth Matrix</h2>
           <div class="hint">Authoritative on-chain <code>IMorpho.market()</code> + per-market <code>oracle.price()</code> seizure math against live Curve &amp; Pendle AMM quotes</div>
         </div>
-        <span class="badge neutral">3h Scheduled On-Chain Snapshot · 5 Primary Markets</span>
+        <span class="badge neutral" id="sec1-badge">Scheduled On-Chain Snapshot</span>
       </div>
       <div class="table-wrap">
         <table>
@@ -326,7 +328,7 @@
         <div class="section-head">
           <div>
             <h2>2. Executable Secondary Exit Curves (On-Chain eth_call)</h2>
-            <div class="hint">Real Curve <code>get_dy</code> slippage vs vault NAV (X-axis = collateral sold at NAV; Section 1 ceilings are debt repaid in loan token; $10k row reflects pool spot discount vs NAV)</div>
+            <div class="hint" id="pool-chart-hint">Real Curve <code>get_dy</code> slippage vs vault NAV (X-axis = collateral sold at NAV; Section 1 ceilings are debt repaid in loan token; $10k row reflects pool spot discount vs NAV)</div>
           </div>
           <div style="display:flex; gap:6px; flex-wrap:wrap;">
             <button class="btn active" id="tab-susdat" onclick="selectPool('susdat')">sUSDat/USDC</button>
@@ -490,7 +492,7 @@
         </div>
         <div class="field">
           <label for="sim-yield">Collateral Yield APY (%)</label>
-          <input type="number" id="sim-yield" value="11.23" step="0.1" oninput="renderSim()" />
+          <input type="number" id="sim-yield" value="" placeholder="—" step="0.1" oninput="renderSim()" />
           <div class="fhint" id="sim-yield-hint">Source: —</div>
         </div>
         <div class="field">
@@ -539,14 +541,14 @@
     <details class="section card" style="padding:14px 18px;">
       <summary style="cursor:pointer; list-style:none; display:flex; flex-wrap:wrap; justify-content:space-between; align-items:center; gap:10px;">
         <div>
-          <strong style="font-size:13px;">Engineering R&amp;D Reference Contracts (Undeployed · Unaudited · 65/65 Live Mainnet Fork-Tested)</strong>
+          <strong style="font-size:13px;">Engineering R&amp;D Reference Contracts (Undeployed · Unaudited · 67/67 Live Mainnet Fork-Tested)</strong>
           <div style="font-size:11.5px; color:var(--muted); margin-top:2px;">Open-source Solidity reference architectures verified in Foundry fork CI; click to view source links (not live deployed TVL).</div>
         </div>
-        <span class="badge neutral">R&amp;D Reference · 65/65 Fork Proofs ▾</span>
+        <span class="badge neutral">R&amp;D Reference · 67/67 Fork Proofs ▾</span>
       </summary>
       <div style="display:flex; gap:8px; flex-wrap:wrap; margin-top:12px; padding-top:10px; border-top:1px solid var(--border);">
-        <a class="badge neutral" href="https://github.com/CruzMolina/saturn-liquidity-proof/blob/main/contracts/src/SaturnMorphoLiquidator.sol" target="_blank" rel="noopener noreferrer">SaturnMorphoLiquidator.sol (19/19 Fork) ↗</a>
-        <a class="badge neutral" href="https://github.com/CruzMolina/saturn-liquidity-proof/blob/main/contracts/src/SaturnBackstopVault.sol" target="_blank" rel="noopener noreferrer">SaturnBackstopVault.sol (46/46 Fork) ↗</a>
+        <a class="badge neutral" href="https://github.com/CruzMolina/saturn-liquidity-proof/blob/main/contracts/src/SaturnMorphoLiquidator.sol" target="_blank" rel="noopener noreferrer">SaturnMorphoLiquidator.sol (20/20 Fork) ↗</a>
+        <a class="badge neutral" href="https://github.com/CruzMolina/saturn-liquidity-proof/blob/main/contracts/src/SaturnBackstopVault.sol" target="_blank" rel="noopener noreferrer">SaturnBackstopVault.sol (47/47 Fork) ↗</a>
         <a class="badge neutral" href="https://github.com/CruzMolina/saturn-liquidity-proof/blob/main/bot/monitor.mjs" target="_blank" rel="noopener noreferrer">Read-Only Morpho Monitor (bot/monitor.mjs) ↗</a>
       </div>
     </details>
@@ -676,8 +678,23 @@
       if (!SNAP) return;
       const { meta, summary, oracle, vault, pools, morphoMarkets, pendleMarkets } = SNAP;
 
-      document.getElementById("pill-block").textContent =
+      const pillBlock = document.getElementById("pill-block");
+      pillBlock.textContent =
         `ETH #${meta.blockNumber.toLocaleString()} · ${fmtSnapshotTime(meta.generatedAt)}`;
+      const snapAgeHrs = (Date.now() - Date.parse(meta.generatedAt)) / 3600000;
+      const staleEl = document.getElementById("stale-banner");
+      if (Number.isFinite(snapAgeHrs) && snapAgeHrs > 4) {
+        staleEl.style.display = "block";
+        staleEl.className = snapAgeHrs > 8 ? "warn-banner" : "warn-banner amber";
+        staleEl.textContent =
+          `Snapshot stale (sampled ${fmtSnapshotTime(meta.generatedAt)}): live Saturn market mode, redemption fees, oracle deviation, and Morpho positions may differ right now.`;
+        pillBlock.style.borderColor = snapAgeHrs > 8 ? "rgba(244,63,94,0.55)" : "rgba(245,158,11,0.55)";
+        pillBlock.style.color = snapAgeHrs > 8 ? "var(--red)" : "var(--amber)";
+      } else {
+        staleEl.style.display = "none";
+        pillBlock.style.borderColor = "";
+        pillBlock.style.color = "";
+      }
 
       const dot = document.getElementById("dot-oracle");
       const txtOracle = document.getElementById("txt-oracle");
@@ -755,6 +772,10 @@
       // Morpho Primary Matrix (grouped by underlying collateral risk: STRCon credit vs 1:1 PYUSDx PT-USDat)
       const primaryMarkets = morphoMarkets.filter((m) => m.primary !== false && m.borrowUsd >= 5000);
       const dustMarkets = morphoMarkets.filter((m) => !primaryMarkets.includes(m));
+      const sec1Title = document.getElementById("sec1-title");
+      const sec1Badge = document.getElementById("sec1-badge");
+      if (sec1Title) sec1Title.textContent = `1. Morpho Curator Market & Exit Depth Matrix (All ${primaryMarkets.length} Primary Markets Quoted)`;
+      if (sec1Badge) sec1Badge.textContent = `Scheduled On-Chain Snapshot · ${primaryMarkets.length} Primary Markets`;
       const creditMarkets = primaryMarkets.filter((m) => m.collateralKind !== "PT-USDat");
       const ptUsdatMarkets = primaryMarkets.filter((m) => m.collateralKind === "PT-USDat");
       const pUsdForTable = pendleMarkets.find((p) => p.name === "USDat");
@@ -787,20 +808,31 @@
             const refillNote =
               m.collateralKind === "PT-USDat"
                 ? `Pool ${fmtUsd(pools.curveUsdatUsdc.usdcBalance)} USDC · needs USDat arb/primary refill`
-                : `Pool ${fmtUsd(pools.curveSusdatUsdc.usdcBalance)} USDC · needs arb/backstop refill`;
+                : `Pool ${fmtUsd(pools.curveSusdatUsdc.usdcBalance)} USDC · needs arb/liquidity refill`;
             chunkCell = `<span style="color:var(--amber);font-weight:600;">${pctStr}</span><div style="font-size:10.5px;color:var(--dim);">${refillNote}</div>`;
           } else {
-            // Calibrate risk badges by collateral type: 1:1 PYUSDx-backed PT-USDat is rate-shock driven (APY spike to HF 1.00),
-            // whereas STRC-backed credit markets gate NEAR-TERM OK on aggregate shared-pool <1.10 HF debt across the Curve silo.
-            const lt110 = (m.hfBuckets?.lt105Usd ?? 0) + (m.hfBuckets?.b105to110Usd ?? 0);
+            // Calibrate risk badges by collateral type: 1:1 PYUSDx-backed PT-USDat checks both rate-shock headroom
+            // AND whether <1.05 HF concentration exceeds 1-tx Curve/Pendle depth (never greenwash concentrated 1.014 HF whales).
+            const lt105 = m.hfBuckets?.lt105Usd ?? 0;
+            const lt110 = lt105 + (m.hfBuckets?.b105to110Usd ?? 0);
             const siloLt110 = m.collateralKind === "PT-USDat" ? sharedUsdLt110 : sharedSusLt110;
             const maxClear = m.maxSingleTxClearUsd || 0;
+            const ptUsdDropPct = m.minHealthFactor > 1.0 ? (1 - 1 / m.minHealthFactor) * 100 : 0;
             const ptUsdReqApySpike =
               m.collateralKind === "PT-USDat" && m.minHealthFactor > 1.0 && m.daysToExpiry > 0
                 ? (1 + (pUsdForTable?.impliedApyPct ?? 4.5) / 100) * (Math.pow(m.minHealthFactor, 365 / m.daysToExpiry) - 1) * 100
                 : null;
+            const ptUsdConcentrated = lt105 > maxClear || lc.ammCapHitOnFullWhale === true;
             if (m.collateralKind === "PT-USDat" && ptUsdReqApySpike !== null && ptUsdReqApySpike >= 10) {
-              statusBadge = `<span class="badge green" title="1:1 PYUSDx-backed stablecoin PT (${m.daysToExpiry}d to expiry): tightest HF ${m.minHealthFactor.toFixed(3)} requires a +${ptUsdReqApySpike.toFixed(1)}% Pendle implied APY spike to hit HF 1.00; tail whale unwinds via multi-chunk USDat arb or maturity">STABLE PT OK</span>`;
+              if (ptUsdConcentrated) {
+                const concReason =
+                  lt105 > maxClear
+                    ? `${fmtUsd(lt105)} below 1.05 HF (tightest HF ${m.minHealthFactor.toFixed(3)} = -${ptUsdDropPct.toFixed(1)}% PT price drop or +${ptUsdReqApySpike.toFixed(1)}% APY spike over ${m.daysToExpiry}d) exceeds ${fmtUsd(maxClear)} 1-tx Curve/Pendle depth`
+                    : `largest whale (${fmtUsd(m.largestBorrowerUsd)}, tightest HF ${m.minHealthFactor.toFixed(3)} = -${ptUsdDropPct.toFixed(1)}% PT price drop or +${ptUsdReqApySpike.toFixed(1)}% APY spike over ${m.daysToExpiry}d) hits Pendle AMM single-tx cap (${fmtUsd(maxClear)} 1-tx clear)`;
+                statusBadge = `<span class="badge amber" title="Concentration risk: ${concReason}; Pendle AMM caps single-tx whale unwind and oracle hardcodes 1 USDat = $1">CONCENTRATED PT</span>`;
+              } else {
+                statusBadge = `<span class="badge green" title="1:1 PYUSDx-backed stablecoin PT (${m.daysToExpiry}d to expiry): tightest HF ${m.minHealthFactor.toFixed(3)} (-${ptUsdDropPct.toFixed(1)}% price drop / +${ptUsdReqApySpike.toFixed(1)}% APY spike to HF 1.00); <1.05 HF debt within 1-tx depth (oracle assumes 1 USDat = $1)">STABLE PT OK</span>`;
+              }
             } else if (lt110 < 1000 && (m.minHealthFactor === null || m.minHealthFactor >= 1.2)) {
               statusBadge = `<span class="badge neutral" title="No active borrowers below 1.20 HF in this market; largest tail whale exceeds 1-tx Curve depth">TAIL REFILL</span>`;
             } else if (siloLt110 <= maxClear) {
@@ -810,14 +842,14 @@
                 siloLt110 > lt110
                   ? `Shared-pool <1.10 HF debt (${fmtUsd(siloLt110)}; this market ${fmtUsd(lt110)}) exceeds 1-tx secondary depth (${fmtUsd(maxClear)})`
                   : `Active <1.10 HF debt (${fmtUsd(lt110)}) exceeds 1-tx secondary depth (${fmtUsd(maxClear)})`;
-              statusBadge = `<span class="badge amber" title="${siloDetail}">REFILL / BACKSTOP</span>`;
+              statusBadge = `<span class="badge amber" title="${siloDetail}">MULTI-TX / REFILL NEEDED</span>`;
             }
             const pctStr = lc.clearablePctOfLargest !== undefined ? `${lc.clearablePctOfLargest}% in 1st tx` : "Partial";
             const refillNote =
               m.collateralKind === "PT-USDat"
                 ? `Pool ${fmtUsd(pools.curveUsdatUsdc.usdcBalance)} USDC · needs USDat arb/primary refill`
-                : `Pool ${fmtUsd(pools.curveSusdatUsdc.usdcBalance)} USDC · needs arb/backstop refill`;
-            chunkCell = `<span style="color:var(--amber);font-weight:600;">${pctStr}</span><div style="font-size:10.5px;color:var(--dim);" title="1st-tx secondary clearable ceiling: ${fmtExactUsd(m.maxSingleTxClearUsd)} via ${lc.route}; larger exits rely on multi-chunk arb refill or primary backstop">${refillNote}</div>`;
+                : `Pool ${fmtUsd(pools.curveSusdatUsdc.usdcBalance)} USDC · needs arb/liquidity refill`;
+            chunkCell = `<span style="color:var(--amber);font-weight:600;">${pctStr}</span><div style="font-size:10.5px;color:var(--dim);" title="1st-tx secondary clearable ceiling: ${fmtExactUsd(m.maxSingleTxClearUsd)} via ${lc.route}; larger exits require multi-chunk arb refill">${refillNote}</div>`;
           }
         }
 
@@ -1273,8 +1305,13 @@
               ? interpolateSlippageBps(pools.curveUsdatUsdc.buyQuotes, col)
               : 0;
           const usdatSellSlip = interpolateSlippageBps(pools.curveUsdatUsdc.quotes, col);
-          const usdtHop = m.loanSymbol === "USDT" ? (pools.curveSusdatUsdc?.usdt3PoolHopBps ?? 1) : 0;
-          const rtBps = Math.max(0, entryBps + usdatBuySlip + usdatSellSlip + usdtHop);
+          const usdtExitHop = m.loanSymbol === "USDT" ? (pools.curveSusdatUsdc?.usdt3PoolHopBps ?? 1) : 0;
+          const usdtEntryHop =
+            m.loanSymbol === "USDT"
+              ? (pools.curveSusdatUsdc?.usdtToUsdc3PoolHopBps ?? pools.curveSusdatUsdc?.usdt3PoolHopBps ?? 1)
+              : 0;
+          const debtShare3x = 2 / 3;
+          const rtBps = Math.max(0, entryBps + usdatBuySlip + usdatSellSlip + (usdtEntryHop + usdtExitHop) * debtShare3x);
           const be = ((col * rtBps) / 10000 / ((15000 * netApy) / 100)) * 365;
           return be <= m.daysToExpiry;
         };
@@ -1393,6 +1430,12 @@
     function renderPoolView() {
       if (!SNAP) return;
       const isSus = ACTIVE_POOL === "susdat";
+      const poolHintEl = document.getElementById("pool-chart-hint");
+      if (poolHintEl) {
+        poolHintEl.innerHTML = isSus
+          ? "Real Curve <code>get_dy</code> slippage vs vault NAV (X-axis = collateral sold at NAV; Section 1 ceilings are debt repaid in loan token; $10k row reflects pool spot discount vs NAV)"
+          : "Real Curve StableSwapNG <code>get_dy</code> slippage vs $1.00 par (X-axis = USDat sold; Section 1 ceilings are debt repaid in loan token)";
+      }
       const allQuotes = isSus ? SNAP.pools.curveSusdatUsdc.quotes : SNAP.pools.curveUsdatUsdc.quotes;
       const chartQuotes = CHART_ZOOM_EXEC
         ? allQuotes.filter((q) => q.notionalUsd <= (isSus ? 500000 : 350000))
@@ -1616,7 +1659,8 @@
                   ? interpolateSlippageBps(SNAP.pools.curveUsdatUsdc.buyQuotes, col)
                   : 0;
               const sellSlip = interpolateSlippageBps(SNAP.pools.curveUsdatUsdc.quotes, col);
-              const rtBps = Math.max(0, entryBps + buySlip + sellSlip + usdtEntryHop + usdtExitHop);
+              const debtShareNow = (levNow - 1) / levNow;
+              const rtBps = Math.max(0, entryBps + buySlip + sellSlip + (usdtEntryHop + usdtExitHop) * debtShareNow);
               const be = ((col * rtBps) / 10000 / ((cand * netApyEst) / 100)) * 365;
               clampedDefault = cand;
               if (be <= m.daysToExpiry) break;
@@ -1712,11 +1756,15 @@
           : null;
       const exceedsQuotedPendleEntry = maxQuotedPendleEntryUsd !== null && totalCollat > maxQuotedPendleEntryUsd;
       const curveInstantSlipBps = interpolateSlippageBps(targetCurvePool.quotes, totalCollat);
-      const usdtHopBps = m.loanSymbol === "USDT" ? (SNAP.pools.curveSusdatUsdc?.usdt3PoolHopBps ?? 1) : 0;
-      const usdtEntryHopBps =
+      const debtShare = lev > 1 ? (lev - 1) / lev : 0;
+      const usdtHopRawBps = m.loanSymbol === "USDT" ? (SNAP.pools.curveSusdatUsdc?.usdt3PoolHopBps ?? 1) : 0;
+      const usdtEntryHopRawBps =
         m.loanSymbol === "USDT"
           ? (SNAP.pools.curveSusdatUsdc?.usdtToUsdc3PoolHopBps ?? SNAP.pools.curveSusdatUsdc?.usdt3PoolHopBps ?? 1)
           : 0;
+      // Curve 3pool USDT<->USDC hops apply strictly to borrowed debt (lev - 1), not user equity
+      const usdtHopBps = usdtHopRawBps * debtShare;
+      const usdtEntryHopBps = usdtEntryHopRawBps * debtShare;
       const exitSlipBps = (isQueueExit
         ? (isSusUnderlying ? (SNAP.vault.redemptionFeeBps ?? 10) + usdatToUsdcExitBps : usdatToUsdcExitBps)
         : pendleExitBps + curveInstantSlipBps) + usdtHopBps;
@@ -1845,6 +1893,19 @@
 
       document.getElementById("sim-cushion").textContent = underwaterOnEntry ? "0.0% (LIQ)" : `${cushionPct.toFixed(1)}%`;
       document.getElementById("sim-cushion").style.color = underwaterOnEntry ? "var(--red)" : "var(--text)";
+      const cushionSubEl = document.getElementById("sim-cushion-sub");
+      if (cushionSubEl) {
+        const hasHaircut = oracleFactor < 0.999;
+        const hasShock = isSusUnderlying && SIM_SHOCK_PCT < 0;
+        cushionSubEl.textContent =
+          hasHaircut && hasShock
+            ? "After oracle haircut & gap shock"
+            : hasHaircut
+              ? "After oracle haircut"
+              : hasShock
+                ? "After weekend gap shock"
+                : "Collateral drop to HF 1.00";
+      }
 
       const beEl = document.getElementById("sim-breakeven");
       const beBlocked = exceedsCurveUsdc || exceedsCurveUsdatEntry || exceedsQuotedPendleEntry || exceedsQuotedPendle;
@@ -1865,7 +1926,7 @@
             : `${qFeeBps}bp queue`;
       let entryLegTag = "";
       const ent3Rnd = lev > 1 ? Math.round(usdtEntryHopBps) : 0;
-      const ent3Tag = ent3Rnd !== 0 ? `${ent3Rnd}bp USDT→USDC + ` : "";
+      const ent3Tag = ent3Rnd !== 0 ? `${ent3Rnd}bp debt USDT→USDC + ` : "";
       if (m.collateralKind.startsWith("PT")) {
         const ptAcqRnd = Math.round(ptUnderlyingAcqBps);
         const ptAcqTag =
@@ -1889,7 +1950,7 @@
           ? `${Math.round(pendleExitBps)}bp Pendle exit + ${Math.round(curveInstantSlipBps)}bp Curve`
           : `${Math.round(curveInstantSlipBps)}bp live Curve`;
       const hopRnd = Math.round(usdtHopBps);
-      const exitLegTag = `${exitLegBase}${hopRnd !== 0 ? ` + ${hopRnd}bp 3pool` : ""}`;
+      const exitLegTag = `${exitLegBase}${hopRnd !== 0 ? ` + ${hopRnd}bp debt 3pool` : ""}`;
       document.getElementById("sim-fee-note").textContent = exceedsCurveUsdc
         ? `Exceeds ${fmtUsd(exitCurvePool.usdcBalance)} Curve USDC depth`
         : exceedsCurveUsdatEntry
