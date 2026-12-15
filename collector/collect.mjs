@@ -252,6 +252,9 @@ async function collectVault(rpc, blockTag, blockTimestamp) {
     vaultPausedHex,
     depFeeHex,
     redFeeHex,
+    baseRedFeeRes,
+    elevDepFeeRes,
+    elevRedFeeRes,
     queuePausedHex,
     queueUnclaimedUsdatHex,
     queuePendingSharesHex,
@@ -271,6 +274,9 @@ async function collectVault(rpc, blockTag, blockTimestamp) {
     rpc.ethCall(v, SELECTORS.paused, blockTag),
     rpc.ethCall(v, SELECTORS.depositFeeBps, blockTag),
     rpc.ethCall(v, SELECTORS.redemptionFeeBps, blockTag),
+    rpc.tryEthCall(v, SELECTORS.baseRedemptionFeeBps, blockTag),
+    rpc.tryEthCall(v, SELECTORS.elevatedDepositFeeBps, blockTag),
+    rpc.tryEthCall(v, SELECTORS.elevatedRedemptionFeeBps, blockTag),
     rpc.ethCall(q, SELECTORS.paused, blockTag),
     // Processed & funded unclaimed USDat segregated inside WithdrawalQueueERC721
     rpc.ethCall(ADDRESSES.USDAT, SELECTORS.balanceOf + padAddress(q), blockTag),
@@ -291,14 +297,18 @@ async function collectVault(rpc, blockTag, blockTimestamp) {
   const grossUsdatBalanceUsd = toFloat(decodeUint(usdatBalHex), 6);
   const marketModeNum = Number(decodeUint(modeHex));
   const redemptionFeeBps = Number(decodeUint(redFeeHex));
+  const baseRedemptionFeeBps = baseRedFeeRes.ok ? Number(decodeUint(baseRedFeeRes.result)) : 10;
+  const elevatedDepositFeeBps = elevDepFeeRes.ok ? Number(decodeUint(elevDepFeeRes.result)) : null;
+  const elevatedRedemptionFeeBps = elevRedFeeRes.ok ? Number(decodeUint(elevRedFeeRes.result)) : null;
 
   const processedUnclaimedUsdatUsd = toFloat(decodeUint(queueUnclaimedUsdatHex), 6);
   const pendingQueueShares = toFloat(decodeUint(queuePendingSharesHex), 18);
 
   // Per StakedUSDat.redeemQueuedShares(): processed claims are already deducted from usdatBalance
-  // and transferred to WithdrawalQueueERC721. Pending unprocessed shares remain claims against usdatBalance.
+  // and transferred to WithdrawalQueueERC721. Pending unprocessed shares settle during US regular hours
+  // at baseRedemptionFeeBps (not off-hours elevatedRedemptionFeeBps), so size vault cash encumbrance at base fee.
   const navForQueue = sharePriceUsd ?? (await readLastKnownNav()) ?? 1.0;
-  const pendingQueueNetUsdatUsd = pendingQueueShares * navForQueue * (1 - redemptionFeeBps / 10000);
+  const pendingQueueNetUsdatUsd = pendingQueueShares * navForQueue * (1 - baseRedemptionFeeBps / 10000);
   const netUnencumberedUsdatUsd = Math.max(0, grossUsdatBalanceUsd - pendingQueueNetUsdatUsd);
 
   // Classify active WithdrawalQueueERC721 NFTs into executable-now vs user minSharePrice limit-blocked
@@ -426,6 +436,9 @@ async function collectVault(rpc, blockTag, blockTimestamp) {
     queuePaused: decodeBool(queuePausedHex),
     depositFeeBps: Number(decodeUint(depFeeHex)),
     redemptionFeeBps,
+    baseRedemptionFeeBps,
+    elevatedDepositFeeBps,
+    elevatedRedemptionFeeBps,
   };
 }
 

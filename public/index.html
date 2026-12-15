@@ -699,7 +699,7 @@
       const dot = document.getElementById("dot-oracle");
       const txtOracle = document.getElementById("txt-oracle");
       if (oracle.healthy) {
-        const nearTrip = (oracle.deviationBps || 0) >= 70;
+        const nearTrip = (oracle.deviationBps || 0) >= (oracle.deviationLimitBps || 100) * 0.7;
         dot.className = nearTrip ? "dot warn" : "dot";
         txtOracle.textContent = nearTrip
           ? `Oracle Near Tripwire (${oracle.deviationBps}/${oracle.deviationLimitBps} bps)`
@@ -1073,9 +1073,10 @@
         `Both <code>sUSDat/USDC</code> (<a href="https://etherscan.io/address/0x5228F1C53475EC7a7Be9099B5bC549268016461d" target="_blank" rel="noopener noreferrer"><code>0x5228F1…</code></a>) and <code>PT-sUSDat/USDC</code> (<a href="https://etherscan.io/address/0xf8D5E47A54DA277F3D6b8946D8D87969469CDC4D" target="_blank" rel="noopener noreferrer"><code>0xf8D5E4…</code></a>) multiply spot/TWAP value by <a href="https://etherscan.io/address/0x8Ec1C3481eD7D02c7d1b3B4ab7793588AAcCf56A" target="_blank" rel="noopener noreferrer"><code>ConstantOracle 0.945</code></a> (explicit -${discText} curator haircut), whereas <code>sUSDat/USDT</code> marks at live NAV (no haircut, 86% LLTV).${pyIdxText}`;
 
       const feePair = `${vault.depositFeeBps ?? 0}/${vault.redemptionFeeBps ?? 10} bps fees`;
+      const baseRedBps = vault.baseRedemptionFeeBps ?? 10;
       const modeMap = {
-        Normal: `Normal (US market hours: ${feePair})`,
-        Elevated: `Elevated (post-Nasdaq close / off-hours: ${feePair})`,
+        Normal: `Normal (US market hours: ${feePair}; Morpho liq 0 bps vault fee)`,
+        Elevated: `Elevated (off-hours anti-arb guard: ${feePair}; US regular hours 0/${baseRedBps} bps, Morpho liq 0 bps vault fee)`,
         Restricted: `Restricted (elevated guardrails active: ${feePair})`,
         Emergency: `Emergency (circuit-breaker active: ${feePair})`,
       };
@@ -1595,6 +1596,10 @@
         defYield = pUsd.impliedApyPct;
         yieldHint = `Live Pendle PT-USDat implied APY (1:1 USDat at ${m.ptExpiry?.slice(0, 10) || "expiry"}; live PendleRouterStatic AMM + Curve buy/sell quotes; Start USDC includes live USDC→USDat leg, toggle above if holding USDat)`;
       }
+      // Auto-select Curve Spot entry on sUSDat during off-hours when Elevated deposit guard >= 100 bps
+      if (m.collateralKind === "sUSDat" && (SNAP.vault.depositFeeBps ?? 0) >= 100) {
+        SIM_SUSDAT_ENTRY = "curve_spot";
+      }
       updateSimEntryBtn();
 
       // Raise leverage slider max to 11x for 91.5% LLTV PT markets (8x for spot sUSDat) and disable STRC shock on PT-USDat
@@ -1765,8 +1770,9 @@
       // Curve 3pool USDT<->USDC hops apply strictly to borrowed debt (lev - 1), not user equity
       const usdtHopBps = usdtHopRawBps * debtShare;
       const usdtEntryHopBps = usdtEntryHopRawBps * debtShare;
+      const baseQueueFeeBps = SNAP.vault.baseRedemptionFeeBps ?? 10;
       const exitSlipBps = (isQueueExit
-        ? (isSusUnderlying ? (SNAP.vault.redemptionFeeBps ?? 10) + usdatToUsdcExitBps : usdatToUsdcExitBps)
+        ? (isSusUnderlying ? baseQueueFeeBps + usdatToUsdcExitBps : usdatToUsdcExitBps)
         : pendleExitBps + curveInstantSlipBps) + usdtHopBps;
       const spotDiscBps = SNAP.pools.curveSusdatUsdc?.spotDiscountBps ?? 0;
       const buyQuotes = SNAP.pools.curveSusdatUsdc?.buyQuotes;
@@ -1838,8 +1844,15 @@
       if (exceedsQuotedPendle) {
         warnings.push(`EXCEEDS QUOTED PENDLE AMM EXIT DEPTH: ${fmtUsd(totalCollat)} exceeds max live pure-AMM Pendle exit quote (${fmtUsd(maxQuotedPendleUsd)}); real Pendle AMM exit impact scales sharply higher above quoted depth (switch to Maturity → Curve to avoid Pendle AMM exit).`);
       }
+      if (m.collateralKind === "sUSDat" && SIM_SUSDAT_ENTRY === "mint" && (SNAP.vault.depositFeeBps ?? 0) >= 100) {
+        warnings.push(`OFF-HOURS DEPOSIT GUARD ACTIVE: Live Elevated deposit fee is ${SNAP.vault.depositFeeBps} bps (0 bps during US regular hours) to block stale-NAV arb; switch to Entry: Curve Buy or wait for US regular hours.`);
+      }
       if (isQueueExit && isSusUnderlying && lev > 1) {
-        warnings.push(`ASYNC QUEUE LEVERAGE NOTE: Unwinding a ${lev.toFixed(1)}x leveraged ${m.collateralKind} loop via WithdrawalQueueERC721 requires fronting external USDC to repay Morpho debt first (or incurring Morpho borrow carry while waiting for queue settlement).`);
+        const elevQNote =
+          SNAP.vault.marketMode === "Elevated" && (SNAP.vault.redemptionFeeBps ?? 10) > baseQueueFeeBps
+            ? ` Normal batches settle during US regular hours at ${baseQueueFeeBps} bps (live off-hours Elevated guard is ${SNAP.vault.redemptionFeeBps} bps).`
+            : "";
+        warnings.push(`ASYNC QUEUE LEVERAGE NOTE: Unwinding a ${lev.toFixed(1)}x leveraged ${m.collateralKind} loop via WithdrawalQueueERC721 requires fronting external USDC to repay Morpho debt first (or incurring Morpho borrow carry while waiting for queue settlement).${elevQNote}`);
       }
       if (exceedsCurveUsdatEntry) {
         warnings.push(`EXCEEDS CURVE USDAT ENTRY INVENTORY: ${fmtUsd(totalCollat)} exceeds ${fmtUsd(SNAP.pools.curveUsdatUsdc.usdatBalance)} live USDat in Curve USDat/USDC (non-KYB USDC→USDat acquisition is capped by pool USDat inventory).`);
@@ -1917,13 +1930,10 @@
             ? `${Math.round(breakevenDays)}d`
             : "Never";
       beEl.style.color = beBlocked || pastExpiry || !Number.isFinite(breakevenDays) ? "var(--red)" : "var(--text)";
-      const qFeeBps = SNAP.vault.redemptionFeeBps ?? 10;
       const qFeeTag =
-        SNAP.vault.marketMode === "Elevated"
-          ? `${qFeeBps}bp off-hrs (10bp mkt)`
-          : SNAP.vault.marketMode && SNAP.vault.marketMode !== "Normal"
-            ? `${qFeeBps}bp ${SNAP.vault.marketMode.toLowerCase()} queue`
-            : `${qFeeBps}bp queue`;
+        SNAP.vault.marketMode === "Elevated" && (SNAP.vault.redemptionFeeBps ?? 10) > baseQueueFeeBps
+          ? `${baseQueueFeeBps}bp reg-hrs queue (${SNAP.vault.redemptionFeeBps}bp off-hrs)`
+          : `${baseQueueFeeBps}bp queue`;
       let entryLegTag = "";
       const ent3Rnd = lev > 1 ? Math.round(usdtEntryHopBps) : 0;
       const ent3Tag = ent3Rnd !== 0 ? `${ent3Rnd}bp debt USDT→USDC + ` : "";
