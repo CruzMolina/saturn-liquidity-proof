@@ -69,6 +69,11 @@ interface IMorphoOracle {
 interface IStakedUSDatFull is IStakedUSDatVault {
     function usdatBalance() external view returns (uint256);
     function deposit(uint256 assets, address receiver) external returns (uint256 shares);
+    function marketMode() external view returns (uint8);
+    function MARKET_MODE_MANAGER_ROLE() external view returns (bytes32);
+    function hasRole(bytes32 role, address account) external view returns (bool);
+    function authorizeRegularMode(uint64 validUntil) external;
+    function setMarketMode(uint8 newMode) external;
 }
 
 interface IQueueOperator is IWithdrawalQueue {
@@ -295,11 +300,30 @@ contract SaturnBackstopForkTest {
         require(IQueueOperator(WITHDRAWAL_QUEUE).hasRole(role, op), "failed to grant fork operator");
     }
 
+    function _grantForkMarketModeManager(address mgr) internal {
+        bytes32 role = IStakedUSDatFull(SUSDAT).MARKET_MODE_MANAGER_ROLE();
+        VM.record();
+        if (IStakedUSDatFull(SUSDAT).hasRole(role, mgr)) return;
+        (bytes32[] memory slots,) = VM.accesses(SUSDAT);
+        VM.store(SUSDAT, slots[slots.length - 1], bytes32(uint256(1)));
+        require(IStakedUSDatFull(SUSDAT).hasRole(role, mgr), "failed to grant fork market mode manager");
+    }
+
     /// @dev Ensures StakedUSDat has enough USDat cash buffer on-fork (resilient if live Saturn rotates STRCon
-    ///      during 6-hourly CI runs), then replays Saturn's WithdrawalQueueERC721 operator settlement batch.
+    ///      during hourly CI runs), then replays Saturn's US-regular-hours WithdrawalQueueERC721 settlement batch.
     function _processQueueTokenOnFork(uint256 tokenId) internal {
+        // Simulate Saturn's real-life US-regular-hours batch settlement (10 bps baseRedemptionFeeBps) when CI runs off-hours
+        uint8 prevMode = IStakedUSDatFull(SUSDAT).marketMode();
+        if (prevMode != 0) {
+            _grantForkMarketModeManager(SYNTH_OPERATOR);
+            VM.startPrank(SYNTH_OPERATOR);
+            IStakedUSDatFull(SUSDAT).authorizeRegularMode(uint64(block.timestamp + 1 hours));
+            VM.stopPrank();
+            require(IStakedUSDatFull(SUSDAT).marketMode() == 0, "failed to enter Regular mode");
+        }
+
         (uint256 reqShares,,,,) = IWithdrawalQueue(WITHDRAWAL_QUEUE).requests(tokenId);
-        uint256 neededCash = IStakedUSDatFull(SUSDAT).previewRedeem(reqShares);
+        uint256 neededCash = IStakedUSDatFull(SUSDAT).convertToAssets(reqShares);
         uint256 liveCash = IStakedUSDatFull(SUSDAT).usdatBalance();
         if (liveCash < neededCash + 5_000e6) {
             uint256 topUp = neededCash + 25_000e6 - liveCash;
@@ -318,6 +342,12 @@ contract SaturnBackstopForkTest {
         VM.startPrank(SYNTH_OPERATOR);
         IQueueOperator(WITHDRAWAL_QUEUE).processRequests(ids);
         VM.stopPrank();
+
+        if (prevMode != 0) {
+            VM.startPrank(SYNTH_OPERATOR);
+            IStakedUSDatFull(SUSDAT).setMarketMode(prevMode);
+            VM.stopPrank();
+        }
     }
 
     // ============ Proof 1: $670k sUSDat/USDT Whale 1-Shot (vs 17.5% on Curve!) ============
@@ -3110,7 +3140,7 @@ contract SaturnBackstopForkTest {
         VM.clearMockedCalls();
 
         // 2. SBV-L1: Seed vault to $20M so 5 bps strcDustCap (~$10k) exceeds an 8,000 sUSDat Requested NFT.
-        //    During a weekend STRConPriceOracle freeze (previewRedeem reverts -> susFb = true), the 35% instant-exit
+        //    During a weekend STRConPriceOracle freeze (convertToAssets reverts -> susFb = true), the 35% instant-exit
         //    reserve floor MUST remain active instead of collapsing to $0!
         _mockFreshPyusd();
         _seedBackstopVault(19_000_000e6);
@@ -3130,7 +3160,7 @@ contract SaturnBackstopForkTest {
         uint256 liqBeforeFreeze = backstop.liquidUsdc();
         VM.mockCallRevert(
             SUSDAT,
-            abi.encodeWithSignature("previewRedeem(uint256)"),
+            abi.encodeWithSignature("convertToAssets(uint256)"),
             bytes("FeedDeviation()")
         );
         uint256 maxOutFrozen = backstop.maxWithdraw(LP_1);

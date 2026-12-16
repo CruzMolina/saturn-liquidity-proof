@@ -22,8 +22,9 @@ interface IAaveV3Pool {
 }
 
 interface IStakedUSDatVault is IERC20 {
+    function convertToAssets(uint256 shares) external view returns (uint256);
     function previewRedeem(uint256 shares) external view returns (uint256);
-    function redemptionFeeBps() external view returns (uint16);
+    function baseRedemptionFeeBps() external view returns (uint16);
     function requestRedeem(uint256 shares, uint256 minSharePrice) external returns (uint256 requestId);
     function isRestricted(address account) external view returns (bool);
 }
@@ -94,7 +95,7 @@ interface ICurve3PoolQuote is ICurve3Pool {
 ///      4. Anti-JIT MEV defense: linear 24-hour vesting on realized non-Aave profits + 1-hour deposit hold lock
 ///         prevent same-block deposit/liquidate/redeem sandwiches.
 ///      5. Fail-closed oracle behavior: while holding active sUSDat, pending sWR, or PT-sUSDat, `totalAssets()` reads
-///         `StakedUSDat.previewRedeem()` / Morpho's canonical oracle, intentionally failing closed during a weekend
+///         `StakedUSDat.convertToAssets()` / Morpho's canonical oracle, intentionally failing closed during a weekend
 ///         `STRConPriceOracle.FeedDeviation()` freeze rather than permitting stale-NAV deposit/withdraw arbitrage.
 ///      REFERENCE IMPLEMENTATION — UNAUDITED. Do not deploy with production funds without an independent audit.
 contract SaturnBackstopVault {
@@ -256,7 +257,7 @@ contract SaturnBackstopVault {
     /// @notice Hard peg cap above 1:1 par when sourcing USDT on Curve 3pool (10 bps) and AUSD on UniV3 1bp (5 bps).
     uint256 private constant MAX_STABLE_SWAP_PREMIUM_BPS = 10;
     uint256 private constant MAX_AUSD_SWAP_PREMIUM_BPS = 5;
-    /// @notice Max AMM slippage net of live redemptionFeeBps() below Pendle 900s TWAP for pre-maturity PT-sUSDat unwinds (12 bps).
+    /// @notice Max AMM slippage net of baseRedemptionFeeBps() below Pendle 900s TWAP for pre-maturity PT-sUSDat unwinds (12 bps).
     uint256 private constant MAX_PT_SUSDAT_AMM_SLIPPAGE_BPS = 12;
     /// @notice Minimum non-zero PT remainder after partial settleHeldPt (blocks 1-wei slot-stranding).
     uint256 private constant MIN_PT_REMAINDER = 15e6;
@@ -593,7 +594,12 @@ contract SaturnBackstopVault {
 
     function _susdatValueUsdat(uint256 shares, bool softFail) internal view returns (uint256 val, bool fellBack) {
         if (shares == 0) return (0, false);
-        return _staticUint(SUSDAT, abi.encodeCall(IStakedUSDatVault.previewRedeem, (shares)), softFail);
+        uint256 gross;
+        (gross, fellBack) = _staticUint(SUSDAT, abi.encodeCall(IStakedUSDatVault.convertToAssets, (shares)), softFail);
+        if (fellBack) return (0, true);
+        (uint256 baseFee,) = _staticUint(SUSDAT, abi.encodeCall(IStakedUSDatVault.baseRedemptionFeeBps, ()), false);
+        uint256 fee = (gross * baseFee + BPS - 1) / BPS;
+        val = gross > fee ? gross - fee : 0;
     }
 
     function _grossNavState()
@@ -711,7 +717,7 @@ contract SaturnBackstopVault {
         returns (uint256)
     {
         (bool ok, int256 twapPrice,) = _chainlinkLatest(PENDLE_SUSDAT_TWAP_ORACLE);
-        (uint256 feeBps,) = _staticUint(SUSDAT, abi.encodeCall(IStakedUSDatVault.redemptionFeeBps, ()), false);
+        (uint256 feeBps,) = _staticUint(SUSDAT, abi.encodeCall(IStakedUSDatVault.baseRedemptionFeeBps, ()), false);
         uint256 totalBps = feeBps + extraSlipBps;
         if (!ok || twapPrice <= 0 || totalBps >= BPS) {
             if (revertOnInvalid) revert InsufficientOutput(0, 1);
@@ -851,7 +857,9 @@ contract SaturnBackstopVault {
             claimUsd = _scaleUsdat(netClaimUsdat, usdatPx);
             discountBps = PROCESSED_NFT_DISCOUNT_BPS;
         } else if (st == IWithdrawalQueue.RequestStatus.Requested && usdatOwed == 0) {
-            (netClaimUsdat,) = _susdatValueUsdat(shares, false);
+            // Use live previewRedeem() (300 bps off-hours Elevated fee + 75-250 bps discount = 375-550 bps > 300 bps
+            // oracle band) so permissionless sellers cannot arb stale off-hours STRC NAV via buyQueuedNft().
+            netClaimUsdat = IStakedUSDatVault(SUSDAT).previewRedeem(shares);
             claimUsd = _scaleUsdat(netClaimUsdat, usdatPx);
             uint256 nav = grossAssets();
             uint256 liq = liquidUsdc();
@@ -1193,9 +1201,14 @@ contract SaturnBackstopVault {
         uint256 avail = liquidUsdc();
         if (usdcPaid > avail) revert InsufficientLiquidUsdc(usdcPaid, avail);
 
-        // Enforce 50% hard reserve for Morpho liquidations (using EMA-marked claimUsd matching grossAssets)
+        // Enforce 50% hard reserve for Morpho liquidations (using EMA-marked NAV claim matching grossAssets so
+        // the full off-hours spread vests over 24h instead of leaking unvested profit to JIT depositors)
         uint256 navBefore = grossAssets();
-        uint256 claimUsd = _scaleUsdat(netClaimUsdat, emaPrice);
+        uint256 navClaimUsdat = netClaimUsdat;
+        if (status == uint8(IWithdrawalQueue.RequestStatus.Requested)) {
+            (navClaimUsdat,) = _susdatValueUsdat(nftShares, false);
+        }
+        uint256 claimUsd = _scaleUsdat(navClaimUsdat, emaPrice);
         uint256 gain = claimUsd > usdcPaid ? claimUsd - usdcPaid : 0;
         uint256 navAfter = navBefore + gain;
         uint256 liqAfter = avail - usdcPaid;
@@ -1355,7 +1368,7 @@ contract SaturnBackstopVault {
             _unwindPtViaPendle(pendleMarket, posPt, posYt, underTok, ptAmount, minUnderlyingOut);
 
         if (isSus) {
-            uint256 expectedUsdat = IStakedUSDatVault(SUSDAT).previewRedeem(underlyingReceived);
+            (uint256 expectedUsdat,) = _susdatValueUsdat(underlyingReceived, false);
             if (!expired) {
                 uint256 twapFloor = _ptSusdatTwapFloor(ptAmount);
                 uint256 floorUsd = twapFloor > oracleFloorUsd ? twapFloor : oracleFloorUsd;
