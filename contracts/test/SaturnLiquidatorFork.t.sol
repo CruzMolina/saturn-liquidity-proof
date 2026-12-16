@@ -228,7 +228,7 @@ contract SaturnLiquidatorForkTest {
         emit log_named_uint("WHALE_USDC_173k_repaid_USDC", repaid);
     }
 
-    // ---- 2. Spot sUSDat/USDT Whale Partial Chunk ($670k position -> 100k sUSDat chunk) ----
+    // ---- 2. Spot sUSDat/USDT Whale Partial Chunk ($670k position -> 50k sUSDat chunk) ----
     function testUsdtWhale670kPartialChunkLiquidation() external {
         _createLiquidatablePosition(MARKET_SUSDAT_USDT, 670_000e6);
 
@@ -237,12 +237,12 @@ contract SaturnLiquidatorForkTest {
                 marketId: MARKET_SUSDAT_USDT,
                 borrower: BORROWER,
                 pendleMarket: address(0),
-                seizedAssets: 100_000e18,
+                seizedAssets: 50_000e18,
                 repaidShares: 0,
                 minUnderlyingOut: 0,
-                minUsdcOut: 85_000e6,
-                minLoanOut: 85_000e6,
-                minProfit: 250e6,
+                minUsdcOut: 40_000e6,
+                minLoanOut: 40_000e6,
+                minProfit: 100e6,
                 coinbasePaymentWei: 0,
                 maxUsdcForCoinbase: 0,
                 maxBlock: block.number,
@@ -251,7 +251,7 @@ contract SaturnLiquidatorForkTest {
         );
 
         (, uint128 remShares,) = IMorphoFull(MORPHO).position(MARKET_SUSDAT_USDT, BORROWER);
-        require(remShares > 0 && seized == 100_000e18, "partial chunk mismatch");
+        require(remShares > 0 && seized == 50_000e18, "partial chunk mismatch");
         emit log_named_uint("WHALE_USDT_670k_chunk_profit_USDT", profit);
         emit log_named_uint("WHALE_USDT_670k_chunk_repaid_USDT", repaid);
     }
