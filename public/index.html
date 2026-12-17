@@ -225,14 +225,14 @@
         <div class="logo">S</div>
         <div>
           <h1>Saturn Market Structure &amp; Risk Monitor</h1>
-          <div class="sub" id="hdr-sub">Scheduled hourly Ethereum snapshot (6h UTC ledger) · verifiable exit depth, per-market Morpho liquidation proof &amp; oracle telemetry</div>
+          <div class="sub" id="hdr-sub">Live browser Ethereum RPC telemetry + hourly GitHub ledger · verifiable exit depth, per-market Morpho liquidation proof &amp; oracle telemetry</div>
         </div>
       </div>
       <div class="meta-bar">
         <span class="pill" id="pill-block">Block #—</span>
         <span class="pill" id="pill-oracle"><span class="dot" id="dot-oracle"></span><span id="txt-oracle">Loading...</span></span>
-        <button class="btn" id="btn-refresh" onclick="refreshLive()" style="display:none;">↻ Refresh Live</button>
-        <a class="pill" id="link-actions" href="https://github.com/CruzMolina/saturn-liquidity-proof/actions/workflows/daily-proof.yml" target="_blank" rel="noopener noreferrer" style="display:none; color:var(--text);">⏱ Hourly Actions Snapshot ↗</a>
+        <button class="btn" id="btn-refresh" onclick="refreshLive()">↻ Refresh Live</button>
+        <a class="pill" id="link-actions" href="https://github.com/CruzMolina/saturn-liquidity-proof/actions/workflows/snapshot.yml" target="_blank" rel="noopener noreferrer" style="display:none; color:var(--text);">⏱ Hourly Ledger ↗</a>
       </div>
     </div>
 
@@ -570,12 +570,16 @@
     let SIM_SUSDAT_ENTRY = "mint";
     let SIM_PT_START_USDC = true;
     let SIM_SHOCK_PCT = 0;
+    let DATA_SOURCE = "cached"; // "cached" | "worker" | "live-browser" | "live-local"
+    let LIVE_IN_FLIGHT = false;
+    let LIVE_LAST_ERR = null;
+    let LIVE_COLLECTOR_MOD = null;
+    const LIVE_AUTO_INTERVAL_MS = 60_000;
     const IS_LOCAL_HOST =
       window.location.hostname === "127.0.0.1" ||
       window.location.hostname === "localhost";
 
     if (IS_LOCAL_HOST) {
-      document.getElementById("btn-refresh").style.display = "inline-flex";
       document.getElementById("hdr-sub").textContent =
         "Live local Ethereum telemetry · verifiable exit depth, per-market Morpho liquidation proof & oracle monitoring";
     } else {
@@ -634,12 +638,79 @@
       return quotes[quotes.length - 1].slippageBps;
     }
 
+    function getOptionalSnapshotUrl() {
+      // Only trust a repo-configured global (never untrusted query params, preventing reflected DOM XSS)
+      const raw = typeof window.SATURN_SNAPSHOT_URL === "string" ? window.SATURN_SNAPSHOT_URL : null;
+      if (!raw) return null;
+      try {
+        const parsed = new URL(raw, window.location.href);
+        if (parsed.protocol === "https:" || parsed.origin === window.location.origin) return parsed.toString();
+      } catch {
+        // ignore invalid URL
+      }
+      return null;
+    }
+
+    function updateBlockPill() {
+      if (!SNAP?.meta) return;
+      const meta = SNAP.meta;
+      const pillBlock = document.getElementById("pill-block");
+      const staleEl = document.getElementById("stale-banner");
+      const ageSec = Math.max(0, Math.round((Date.now() - Date.parse(meta.generatedAt)) / 1000));
+      const snapAgeHrs = ageSec / 3600;
+      const isLive = DATA_SOURCE === "live-browser" || DATA_SOURCE === "live-local";
+      const syncTag = LIVE_IN_FLIGHT ? " · syncing..." : "";
+
+      if (isLive) {
+        pillBlock.innerHTML = `<span class="dot" style="margin-right:2px;"></span>LIVE · ETH #${meta.blockNumber.toLocaleString()} · ${fmtAge(ageSec)}${syncTag}`;
+        pillBlock.title = `Live direct Ethereum RPC (${meta.rpcUsed || "public RPC"}) · auto-refreshes every 60s`;
+        pillBlock.style.borderColor = "rgba(16,185,129,0.45)";
+        pillBlock.style.color = "var(--green)";
+      } else {
+        const prefix = DATA_SOURCE === "worker" ? "Worker" : "Cached";
+        pillBlock.textContent = `${prefix} · ETH #${meta.blockNumber.toLocaleString()} · ${fmtSnapshotTime(meta.generatedAt)}${syncTag}`;
+        pillBlock.title = LIVE_LAST_ERR
+          ? `Showing ${prefix.toLowerCase()} snapshot (browser RPC fallback: ${LIVE_LAST_ERR})`
+          : `Showing ${prefix.toLowerCase()} snapshot while syncing live Ethereum RPC`;
+      }
+
+      if (Number.isFinite(snapAgeHrs) && snapAgeHrs > 4) {
+        staleEl.style.display = "block";
+        staleEl.className = snapAgeHrs > 8 ? "warn-banner" : "warn-banner amber";
+        staleEl.textContent = LIVE_IN_FLIGHT
+          ? `Loaded cached snapshot (${fmtSnapshotTime(meta.generatedAt)}) · syncing live Ethereum block in browser...`
+          : `Snapshot stale (sampled ${fmtSnapshotTime(meta.generatedAt)}): live Saturn market mode, redemption fees, oracle deviation, and Morpho positions may differ right now.${LIVE_LAST_ERR ? " Click Refresh Live to retry browser RPC." : ""}`;
+        pillBlock.style.borderColor = snapAgeHrs > 8 ? "rgba(244,63,94,0.55)" : "rgba(245,158,11,0.55)";
+        pillBlock.style.color = snapAgeHrs > 8 ? "var(--red)" : "var(--amber)";
+      } else {
+        staleEl.style.display = "none";
+        if (!isLive) {
+          pillBlock.style.borderColor = "";
+          pillBlock.style.color = "";
+        }
+      }
+    }
+
     async function loadSnapshot() {
+      const workerSnapUrl = getOptionalSnapshotUrl();
+      let snapRes = null;
+      if (workerSnapUrl) {
+        try {
+          const r = await fetch(workerSnapUrl + (workerSnapUrl.includes("?") ? "&" : "?") + "t=" + Date.now());
+          if (r.ok) {
+            snapRes = r;
+            DATA_SOURCE = "worker";
+          }
+        } catch {
+          // fall back to static ./snapshot.json
+        }
+      }
       const [res, histRes] = await Promise.all([
-        fetch("./snapshot.json?t=" + Date.now()),
+        snapRes ? Promise.resolve(snapRes) : fetch("./snapshot.json?t=" + Date.now()),
         fetch("./history.jsonl?t=" + Date.now()).catch(() => null),
       ]);
       SNAP = await res.json();
+      if (!snapRes) DATA_SOURCE = "cached";
       if (histRes && histRes.ok) {
         const txt = await histRes.text();
         HISTORY = txt
@@ -652,25 +723,63 @@
           .filter(Boolean);
       }
       renderAll();
+      // Immediately upgrade cached static paint to current-block live Ethereum state in browser
+      refreshLive({ silent: true });
     }
 
-    async function refreshLive() {
+    async function refreshLive({ silent = false } = {}) {
+      if (LIVE_IN_FLIGHT) return;
+      LIVE_IN_FLIGHT = true;
       const btn = document.getElementById("btn-refresh");
-      btn.disabled = true;
-      btn.textContent = "Refreshing...";
+      if (btn) {
+        btn.disabled = true;
+        btn.textContent = silent ? "Syncing live..." : "Refreshing...";
+      }
+      updateBlockPill();
+
       try {
-        const res = await fetch("/api/refresh", { method: "POST" });
-        if (res.ok) {
-          SNAP = await res.json();
+        let updated = false;
+        if (IS_LOCAL_HOST && !silent) {
+          try {
+            const res = await fetch("/api/refresh", { method: "POST" });
+            if (res.ok) {
+              SNAP = await res.json();
+              DATA_SOURCE = "live-local";
+              LIVE_LAST_ERR = null;
+              updated = true;
+            }
+          } catch {
+            // fall through to browser RPC collector
+          }
+        }
+        if (!updated) {
+          if (!LIVE_COLLECTOR_MOD) {
+            LIVE_COLLECTOR_MOD = await import("./lib/collector-core.js");
+          }
+          const fallbackNavUsd = SNAP?.vault?.sharePriceUsd ?? SNAP?.pools?.curveSusdatUsdc?.navUsedUsd ?? null;
+          const liveSnap = await LIVE_COLLECTOR_MOD.collectSnapshotCore({ fallbackNavUsd });
+          if (liveSnap && liveSnap.meta && liveSnap.meta.blockNumber) {
+            SNAP = liveSnap;
+            DATA_SOURCE = "live-browser";
+            LIVE_LAST_ERR = null;
+            updated = true;
+          }
+        }
+        if (updated) {
           renderAll();
-        } else {
+        }
+      } catch (e) {
+        LIVE_LAST_ERR = e?.message || "RPC unavailable";
+        if (!silent && !SNAP) {
           await loadSnapshot();
         }
-      } catch {
-        await loadSnapshot();
       } finally {
-        btn.disabled = false;
-        btn.textContent = "↻ Refresh Live";
+        LIVE_IN_FLIGHT = false;
+        if (btn) {
+          btn.disabled = false;
+          btn.textContent = "↻ Refresh Live";
+        }
+        updateBlockPill();
       }
     }
 
@@ -678,23 +787,7 @@
       if (!SNAP) return;
       const { meta, summary, oracle, vault, pools, morphoMarkets, pendleMarkets } = SNAP;
 
-      const pillBlock = document.getElementById("pill-block");
-      pillBlock.textContent =
-        `ETH #${meta.blockNumber.toLocaleString()} · ${fmtSnapshotTime(meta.generatedAt)}`;
-      const snapAgeHrs = (Date.now() - Date.parse(meta.generatedAt)) / 3600000;
-      const staleEl = document.getElementById("stale-banner");
-      if (Number.isFinite(snapAgeHrs) && snapAgeHrs > 4) {
-        staleEl.style.display = "block";
-        staleEl.className = snapAgeHrs > 8 ? "warn-banner" : "warn-banner amber";
-        staleEl.textContent =
-          `Snapshot stale (sampled ${fmtSnapshotTime(meta.generatedAt)}): live Saturn market mode, redemption fees, oracle deviation, and Morpho positions may differ right now.`;
-        pillBlock.style.borderColor = snapAgeHrs > 8 ? "rgba(244,63,94,0.55)" : "rgba(245,158,11,0.55)";
-        pillBlock.style.color = snapAgeHrs > 8 ? "var(--red)" : "var(--amber)";
-      } else {
-        staleEl.style.display = "none";
-        pillBlock.style.borderColor = "";
-        pillBlock.style.color = "";
-      }
+      updateBlockPill();
 
       const dot = document.getElementById("dot-oracle");
       const txtOracle = document.getElementById("txt-oracle");
@@ -775,7 +868,19 @@
       const sec1Title = document.getElementById("sec1-title");
       const sec1Badge = document.getElementById("sec1-badge");
       if (sec1Title) sec1Title.textContent = `1. Morpho Curator Market & Exit Depth Matrix (All ${primaryMarkets.length} Primary Markets Quoted)`;
-      if (sec1Badge) sec1Badge.textContent = `Scheduled On-Chain Snapshot · ${primaryMarkets.length} Primary Markets`;
+      if (sec1Badge) {
+        const isLiveSrc = DATA_SOURCE === "live-browser" || DATA_SOURCE === "live-local";
+        const srcPrefix =
+          DATA_SOURCE === "live-browser"
+            ? "Live Browser RPC"
+            : DATA_SOURCE === "live-local"
+              ? "Live Local RPC"
+              : DATA_SOURCE === "worker"
+                ? "Worker Cached Snapshot"
+                : "Scheduled On-Chain Snapshot";
+        sec1Badge.textContent = `${srcPrefix} · ${primaryMarkets.length} Primary Markets`;
+        sec1Badge.className = isLiveSrc ? "badge pass" : "badge neutral";
+      }
       const creditMarkets = primaryMarkets.filter((m) => m.collateralKind !== "PT-USDat");
       const ptUsdatMarkets = primaryMarkets.filter((m) => m.collateralKind === "PT-USDat");
       const pUsdForTable = pendleMarkets.find((p) => p.name === "USDat");
@@ -1334,6 +1439,12 @@
         }
         updateSimDefaults();
       } else {
+        for (const opt of sel.options) {
+          const m = primaryMarkets.find((x) => x.marketId === opt.value);
+          if (m) {
+            opt.textContent = `${m.label} (Idle ${fmtUsd(m.idleLiquidityUsd)} · Borrow ${m.borrowApyPct !== null ? m.borrowApyPct.toFixed(2) + "%" : "n/a"})`;
+          }
+        }
         renderSim();
       }
 
@@ -1973,6 +2084,20 @@
     }
 
     loadSnapshot();
+    setInterval(() => {
+      if (SNAP) updateBlockPill();
+    }, 10_000);
+    setInterval(() => {
+      if (!document.hidden && !LIVE_IN_FLIGHT) refreshLive({ silent: true });
+    }, LIVE_AUTO_INTERVAL_MS);
+    document.addEventListener("visibilitychange", () => {
+      if (!document.hidden && SNAP && !LIVE_IN_FLIGHT) {
+        const ageMs = Date.now() - Date.parse(SNAP.meta.generatedAt);
+        if (!Number.isFinite(ageMs) || ageMs >= LIVE_AUTO_INTERVAL_MS) {
+          refreshLive({ silent: true });
+        }
+      }
+    });
   </script>
 </body>
 </html>

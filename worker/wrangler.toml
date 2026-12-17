@@ -1,0 +1,29 @@
+name = "saturn-liquidity-monitor"
+main = "src/index.js"
+compatibility_date = "2026-01-01"
+
+[triggers]
+# Runs every 15 minutes on Cloudflare's free tier (96 runs/day; never drops schedules)
+crons = ["*/15 * * * *"]
+
+# Optional: bind a Cloudflare KV namespace for <50ms edge-cached /snapshot.json + alert dedup
+# Run: npx wrangler kv namespace create SATURN_KV
+# [[kv_namespaces]]
+# binding = "SATURN_KV"
+# id = "<your-kv-namespace-id>"
+
+[vars]
+# "dispatch" (default, 1 subrequest, works on $0 Free tier) pings GitHub snapshot.yml reliably.
+# Set "full" on Cloudflare Workers Paid (1,000 subrequests) for in-Worker KV snapshot caching + deduped alerts.
+WORKER_MODE = "dispatch"
+GITHUB_REPO = "CruzMolina/saturn-liquidity-proof"
+GITHUB_WORKFLOW_FILE = "snapshot.yml"
+GITHUB_REF = "main"
+GITHUB_DISPATCH_INTERVAL_MS = "3600000"
+
+# Configure secrets with `npx wrangler secret put <NAME>`:
+# - ETH_RPC_URL          (optional dedicated Ethereum RPC)
+# - ALERT_WEBHOOK_URL    (optional Slack/Discord webhook for risk threshold alerts)
+# - TELEGRAM_BOT_TOKEN   (optional Telegram bot token)
+# - TELEGRAM_CHAT_ID     (optional Telegram chat/group ID)
+# - GITHUB_TOKEN         (optional fine-grained PAT with Actions:write to trigger hourly snapshot.yml ledger commits)

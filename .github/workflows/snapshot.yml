@@ -1,0 +1,89 @@
+name: Saturn Live Snapshot & Pages Deploy
+
+on:
+  schedule:
+    # Hourly background ledger refresh (browser clients also fetch live current-block RPC directly)
+    - cron: "17 * * * *"
+  push:
+    branches: [main]
+    paths:
+      - "public/index.html"
+      - "public/lib/**"
+      - "collector/**"
+      - ".github/workflows/snapshot.yml"
+  workflow_dispatch:
+
+concurrency:
+  group: saturn-snapshot-pages
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+  pages: write
+  id-token: write
+
+jobs:
+  collect-and-publish:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Setup Node 24
+        uses: actions/setup-node@v7
+        with:
+          node-version: 24
+
+      - name: Collect live on-chain Ethereum snapshot
+        env:
+          ETH_RPC_URL: ${{ secrets.ETH_RPC_URL }}
+          ENABLE_ALERTS: "1"
+          ALERT_WEBHOOK_URL: ${{ secrets.ALERT_WEBHOOK_URL }}
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+        run: |
+          for attempt in 1 2 3; do
+            echo "Collection attempt $attempt..."
+            if npm run collect; then
+              exit 0
+            fi
+            echo "Collection attempt $attempt failed; retrying in 10s..."
+            sleep 10
+          done
+          exit 1
+
+      - name: Commit updated snapshot.json and history.jsonl when changed
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          if ! git diff --quiet public/snapshot.json public/history.jsonl 2>/dev/null || [ -n "$(git status --porcelain public/snapshot.json public/history.jsonl)" ]; then
+            git add public/snapshot.json public/history.jsonl
+            git commit -m "chore: refresh live Saturn liquidity snapshot"
+            for push_try in 1 2 3; do
+              git fetch origin main
+              git rebase -X theirs origin/main
+              if git push; then
+                exit 0
+              fi
+              sleep 5
+            done
+            exit 1
+          fi
+
+      - name: Upload static dashboard artifact for GitHub Pages
+        uses: actions/upload-pages-artifact@v5
+        with:
+          path: public
+
+  deploy-pages:
+    needs: collect-and-publish
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Deploy Saturn Market Structure Monitor to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v5
