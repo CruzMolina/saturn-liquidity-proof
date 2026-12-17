@@ -3119,7 +3119,6 @@ contract SaturnBackstopForkTest {
         uint256 claimedUsdat = backstop.instantExitUsdat();
         require(claimedUsdat > 15_000e6, "expected claimed USDat");
 
-        VM.warp(block.timestamp + 25 hours);
         _mockFreshPyusd();
         uint256 navAtPar = backstop.grossAssets();
 
