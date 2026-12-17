@@ -146,6 +146,20 @@ export default {
           });
         }
       }
+      if ((env.WORKER_MODE || "dispatch") !== "full") {
+        // Free-tier safe fallback (1 subrequest): proxy the latest GitHub Pages snapshot instead of running 100+ RPC calls
+        const fallbackUrl =
+          env.FALLBACK_SNAPSHOT_URL || "https://cruzmolina.github.io/saturn-liquidity-proof/snapshot.json";
+        const upstream = await fetch(fallbackUrl);
+        return new Response(upstream.body, {
+          status: upstream.status,
+          headers: {
+            ...CORS_HEADERS,
+            "Content-Type": "application/json; charset=utf-8",
+            "Cache-Control": "public, max-age=30",
+          },
+        });
+      }
       const rpcs = env.ETH_RPC_URL ? [env.ETH_RPC_URL, ...DEFAULT_RPCS] : DEFAULT_RPCS;
       const snap = await collectSnapshotCore({ rpcs });
       return new Response(JSON.stringify(snap), {

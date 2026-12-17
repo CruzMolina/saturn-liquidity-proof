@@ -3,8 +3,9 @@ main = "src/index.js"
 compatibility_date = "2026-01-01"
 
 [triggers]
-# Runs every 15 minutes on Cloudflare's free tier (96 runs/day; never drops schedules)
-crons = ["*/15 * * * *"]
+# Hourly on Cloudflare's free tier (never drops schedules; zero KV required for dispatch mode).
+# Change to "*/15 * * * *" if using WORKER_MODE = "full" with SATURN_KV bound on Workers Paid.
+crons = ["17 * * * *"]
 
 # Optional: bind a Cloudflare KV namespace for <50ms edge-cached /snapshot.json + alert dedup
 # Run: npx wrangler kv namespace create SATURN_KV
@@ -19,7 +20,7 @@ WORKER_MODE = "dispatch"
 GITHUB_REPO = "CruzMolina/saturn-liquidity-proof"
 GITHUB_WORKFLOW_FILE = "snapshot.yml"
 GITHUB_REF = "main"
-GITHUB_DISPATCH_INTERVAL_MS = "3600000"
+GITHUB_DISPATCH_INTERVAL_MS = "3300000"
 
 # Configure secrets with `npx wrangler secret put <NAME>`:
 # - ETH_RPC_URL          (optional dedicated Ethereum RPC)
