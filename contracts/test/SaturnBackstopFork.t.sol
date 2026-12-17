@@ -2218,26 +2218,30 @@ contract SaturnBackstopForkTest {
         require(okWhale, "approve whaleNft failed");
         backstop.buyQueuedNft(whaleNft, 0);
 
-        // Immediately trying to redeem seasoned $5M in the SAME tx (would push honest $1M LPs to ~100% util) MUST revert!
+        // Redeem 95% of whaleShares (~$4.75M) so the claim stays below liquidUsdc() even past $1.25 sUSDat NAV
+        // while still pushing honest LPs >80% illiquid, cleanly asserting UtilizationLimitExceeded across all 5 checks.
+        uint256 whaleDrainShares = (whaleShares * 95) / 100;
+
+        // Immediately trying to redeem seasoned ~$4.75M in the SAME tx (would push honest $1M LPs >80% util) MUST revert!
         VM.expectPartialRevert(SaturnBackstopVault.UtilizationLimitExceeded.selector);
-        backstop.redeem(whaleShares, JIT_ATTACKER, JIT_ATTACKER);
+        backstop.redeem(whaleDrainShares, JIT_ATTACKER, JIT_ATTACKER);
 
         // Round-7 M-1: Advancing 1 block (12 seconds) OR 2 hours MUST STILL block the full-drain bypass!
         VM.roll(block.number + 1);
         VM.warp(block.timestamp + 12);
         VM.expectPartialRevert(SaturnBackstopVault.UtilizationLimitExceeded.selector);
-        backstop.redeem(whaleShares, JIT_ATTACKER, JIT_ATTACKER);
+        backstop.redeem(whaleDrainShares, JIT_ATTACKER, JIT_ATTACKER);
 
         VM.warp(block.timestamp + 2 hours);
         VM.expectPartialRevert(SaturnBackstopVault.UtilizationLimitExceeded.selector);
-        backstop.redeem(whaleShares, JIT_ATTACKER, JIT_ATTACKER);
+        backstop.redeem(whaleDrainShares, JIT_ATTACKER, JIT_ATTACKER);
 
         // Round-8 M-4 / Round-9 M-2 / Round-10 H-2: Even after 48 hours (>24h vesting) while the Requested NFT is STILL unsettled,
         // the live mark-to-market Requested reserve guard MUST remain active (`instantExitRequestedShares > 0`)!
         VM.warp(block.timestamp + 48 hours);
         require(backstop.instantExitRequestedShares() == 1_000_000e18, "expected instantExitRequestedShares tracked");
         VM.expectPartialRevert(SaturnBackstopVault.UtilizationLimitExceeded.selector);
-        backstop.redeem(whaleShares, JIT_ATTACKER, JIT_ATTACKER);
+        backstop.redeem(whaleDrainShares, JIT_ATTACKER, JIT_ATTACKER);
 
         // Honest withdrawal that preserves the 35% Requested reserve floor still succeeds while the Requested NFT settles
         uint256 maxAllowed = backstop.maxRedeem(JIT_ATTACKER);
@@ -2245,11 +2249,11 @@ contract SaturnBackstopForkTest {
         VM.stopPrank();
 
         // Once Saturn processes the Requested NFT, BEFORE claimProcessedNft() is called, the reserve floor MUST
-        // transition seamlessly from Requested (35%) into Total (65%) with ZERO gap (whale still cannot drain $5M)!
+        // transition seamlessly from Requested (35%) into Total (65%) with ZERO gap (whale still cannot drain ~$4.9M)!
         _processQueueTokenOnFork(whaleNft);
         VM.startPrank(JIT_ATTACKER);
         VM.expectPartialRevert(SaturnBackstopVault.UtilizationLimitExceeded.selector);
-        backstop.redeem(whaleShares, JIT_ATTACKER, JIT_ATTACKER);
+        backstop.redeem(whaleDrainShares, JIT_ATTACKER, JIT_ATTACKER);
         VM.stopPrank();
 
         // After claimProcessedNft() settles it, principal migrates cleanly from instantExitRequestedShares -> instantExitUsdat

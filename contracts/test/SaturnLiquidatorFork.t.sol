@@ -131,7 +131,9 @@ contract SaturnLiquidatorForkTest {
         if (idle >= neededLoanAssets) return;
 
         uint256 topUp = neededLoanAssets - idle + 10_000e6;
-        address donor = mp.loanToken == liquidator.USDC() ? AAVE_USDC_POOL : AAVE_USDT_POOL;
+        address donor = mp.loanToken == liquidator.USDC()
+            ? AAVE_USDC_POOL
+            : mp.loanToken == liquidator.USDT() ? AAVE_USDT_POOL : MORPHO;
 
         VM.startPrank(donor);
         _safeTransfer(mp.loanToken, LENDER, topUp);
