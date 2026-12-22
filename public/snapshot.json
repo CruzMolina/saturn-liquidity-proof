@@ -1,10 +1,10 @@
 {
   "meta": {
-    "generatedAt": "2026-12-22T04:18:11.919Z",
+    "generatedAt": "2026-12-22T05:18:16.020Z",
     "chain": "ethereum",
     "chainId": 1,
-    "blockNumber": 26683494,
-    "blockTimestamp": 1797913067,
+    "blockNumber": 26683794,
+    "blockTimestamp": 1797916667,
     "rpcUsed": "https://ethereum-rpc.publicnode.com",
     "morphoDataSource": "onchain-irm + graphql",
     "disclaimer": "Read-only on-chain snapshot for technical & risk transparency. Executable quotes apply to the sampled block only and are not guaranteed execution commitments."
@@ -16,11 +16,11 @@
     "netUnencumberedPct": 13.33,
     "pendingQueueEstUsdatUsd": 1302174.84,
     "processedUnclaimedUsdatUsd": 123271.88,
-    "totalMorphoSupplyUsd": 7404213.18,
-    "totalMorphoBorrowUsd": 5700021.8,
-    "susdatMorphoBorrowUsd": 1947217.07,
-    "ptSusdatMorphoBorrowUsd": 1353420.72,
-    "ptUsdatMorphoBorrowUsd": 2399384.01,
+    "totalMorphoSupplyUsd": 7404244.23,
+    "totalMorphoBorrowUsd": 5700052.88,
+    "susdatMorphoBorrowUsd": 1947232.91,
+    "ptSusdatMorphoBorrowUsd": 1353427.52,
+    "ptUsdatMorphoBorrowUsd": 2399392.45,
     "maxCurveClearUsdcMarketUsd": 738789,
     "maxCurveClearUsdtMarketUsd": 495785,
     "maxCurveClearPtSusdatUsdcUsd": 709628,
@@ -36,12 +36,12 @@
     "primaryFeed": "0xc353ac4b425f818ad87e228bf816e15c2173ac07",
     "referenceFeed": "0x67d4ae9f265270ae123c08d2657536771d19cd91",
     "primaryPriceUsd": 104.77990919,
-    "referencePriceUsd": 105.17840268,
-    "primaryAgeSec": 26544,
-    "referenceAgeSec": 5328,
-    "deviationBps": 38.03,
+    "referencePriceUsd": 104.58996607,
+    "primaryAgeSec": 30144,
+    "referenceAgeSec": 1572,
+    "deviationBps": 18.13,
     "deviationLimitBps": 300,
-    "headroomBps": 261.97,
+    "headroomBps": 281.87,
     "maxApiStalenessSec": 93600,
     "boundsUsd": {
       "min": 20,
@@ -370,23 +370,23 @@
       "liquidationBonusBps": 438.4,
       "ptExpiry": null,
       "daysToExpiry": null,
-      "supplyUsd": 1105242.25,
-      "borrowUsd": 994736.96,
+      "supplyUsd": 1105251.47,
+      "borrowUsd": 994746.19,
       "idleLiquidityUsd": 110505.28,
       "utilizationPct": 90,
-      "rateAtTargetPerSec": 2.5767473247086085e-9,
+      "rateAtTargetPerSec": 2.5767473290372653e-9,
       "feePct": 0,
       "supplyApyPct": 7.62,
       "borrowApyPct": 8.47,
       "positionsVerified": true,
       "borrowerCount": 4,
-      "largestBorrowerUsd": 897692.58,
+      "largestBorrowerUsd": 897700.91,
       "largestBorrowerHf": 1.7115,
       "hfBuckets": {
         "lt105Usd": 0,
         "b105to110Usd": 0,
         "b110to120Usd": 0,
-        "gt120Usd": 994736.45
+        "gt120Usd": 994745.68
       },
       "hfSource": "onchain-multicall3",
       "minHealthFactor": 1.3817,
@@ -398,10 +398,10 @@
       "pendleEntryQuotes": null,
       "liquidationCheck": {
         "route": "Morpho Callback -> Curve sUSDat/USDC -> 3pool USDT",
-        "largestBorrowerDebtUsd": 897692.58,
-        "seizedShares": 903049.55,
-        "expectedLoanOutUsd": 833257.56,
-        "netLiquidatorProfitUsd": -64435.02,
+        "largestBorrowerDebtUsd": 897700.91,
+        "seizedShares": 903057.93,
+        "expectedLoanOutUsd": 833262.78,
+        "netLiquidatorProfitUsd": -64438.13,
         "netLiquidatorMarginBps": -717.8,
         "clearablePctOfLargest": 55.2,
         "estimatedChunks": 2,
@@ -427,23 +427,23 @@
       "liquidationBonusBps": 261.7,
       "ptExpiry": null,
       "daysToExpiry": null,
-      "supplyUsd": 1057533.97,
-      "borrowUsd": 951717.2,
+      "supplyUsd": 1057540.57,
+      "borrowUsd": 951723.8,
       "idleLiquidityUsd": 105816.77,
       "utilizationPct": 89.99,
-      "rateAtTargetPerSec": 1.9252851789245065e-9,
+      "rateAtTargetPerSec": 1.9252843571334504e-9,
       "feePct": 0,
       "supplyApyPct": 5.63,
       "borrowApyPct": 6.26,
       "positionsVerified": true,
       "borrowerCount": 9,
-      "largestBorrowerUsd": 470859.91,
+      "largestBorrowerUsd": 470863.17,
       "largestBorrowerHf": 1.5662,
       "hfBuckets": {
         "lt105Usd": 0,
-        "b105to110Usd": 36679.48,
-        "b110to120Usd": 100921.21,
-        "gt120Usd": 814116.51
+        "b105to110Usd": 36679.74,
+        "b110to120Usd": 100921.91,
+        "gt120Usd": 814122.13
       },
       "hfSource": "onchain-multicall3",
       "minHealthFactor": 1.062,
@@ -455,10 +455,10 @@
       "pendleEntryQuotes": null,
       "liquidationCheck": {
         "route": "Morpho Callback -> Curve sUSDat/USDC",
-        "largestBorrowerDebtUsd": 470859.91,
-        "seizedShares": 493343.01,
-        "expectedLoanOutUsd": 491537.39,
-        "netLiquidatorProfitUsd": 20677.48,
+        "largestBorrowerDebtUsd": 470863.17,
+        "seizedShares": 493346.43,
+        "expectedLoanOutUsd": 491540.64,
+        "netLiquidatorProfitUsd": 20677.47,
         "netLiquidatorMarginBps": 439.1,
         "clearablePctOfLargest": 100,
         "estimatedChunks": 1,
@@ -485,10 +485,10 @@
       "ptExpiry": null,
       "daysToExpiry": null,
       "supplyUsd": 2200.63,
-      "borrowUsd": 762.91,
+      "borrowUsd": 762.92,
       "idleLiquidityUsd": 1437.72,
       "utilizationPct": 34.67,
-      "rateAtTargetPerSec": 6.745168633040003e-10,
+      "rateAtTargetPerSec": 6.721539724537592e-10,
       "feePct": 0,
       "supplyApyPct": 0.4,
       "borrowApyPct": 1.15,
@@ -505,18 +505,18 @@
       "hfSource": "onchain-multicall3",
       "minHealthFactor": 1.76,
       "warnings": [],
-      "maxSingleTxClearUsd": 501641,
-      "optimalProfitChunkUsd": 291495,
-      "optimalChunkProfitUsd": 5558.92,
+      "maxSingleTxClearUsd": 500909,
+      "optimalProfitChunkUsd": 291071,
+      "optimalChunkProfitUsd": 5543.1,
       "pendleImpactQuotes": null,
       "pendleEntryQuotes": null,
       "liquidationCheck": {
         "route": "Morpho Callback -> Curve sUSDat/USDC -> UniV3 AUSD",
         "largestBorrowerDebtUsd": 400.09,
         "seizedShares": 402.96,
-        "expectedLoanOutUsd": 414.31,
-        "netLiquidatorProfitUsd": 14.22,
-        "netLiquidatorMarginBps": 355.4,
+        "expectedLoanOutUsd": 414.29,
+        "netLiquidatorProfitUsd": 14.2,
+        "netLiquidatorMarginBps": 354.8,
         "clearablePctOfLargest": 100,
         "estimatedChunks": 1,
         "status": "CLEARS_PROFITABLY"
@@ -532,39 +532,39 @@
       "oracleAddress": "0xf8D5E47A54DA277F3D6b8946D8D87969469CDC4D",
       "oracleLive": true,
       "oracleError": null,
-      "oraclePriceUsd": 0.91964,
+      "oraclePriceUsd": 0.919649,
       "oracleVsNavPct": -5.5,
       "oracleBasisNote": "vs Pendle 900s TWAP (-5.5% ConstantOracle)",
-      "pendleTwapUsd": 0.973164,
+      "pendleTwapUsd": 0.973173,
       "pendlePyIndex": 1.05971,
       "lltvPct": 91.5,
       "liquidationBonusBps": 261.7,
       "ptExpiry": "2027-01-14T00:00:00.000Z",
       "daysToExpiry": 23,
-      "supplyUsd": 1503721.09,
-      "borrowUsd": 1353420.72,
+      "supplyUsd": 1503727.88,
+      "borrowUsd": 1353427.52,
       "idleLiquidityUsd": 150300.37,
       "utilizationPct": 90,
-      "rateAtTargetPerSec": 1.3943308709000075e-9,
+      "rateAtTargetPerSec": 1.3943320194766879e-9,
       "feePct": 0,
       "supplyApyPct": 4.05,
       "borrowApyPct": 4.5,
       "positionsVerified": true,
       "borrowerCount": 7,
-      "largestBorrowerUsd": 730088.11,
+      "largestBorrowerUsd": 730091.78,
       "largestBorrowerHf": 1.1882,
       "hfBuckets": {
         "lt105Usd": 0,
-        "b105to110Usd": 433411.99,
-        "b110to120Usd": 910944.18,
-        "gt120Usd": 9064.54
+        "b105to110Usd": 433414.17,
+        "b110to120Usd": 910948.76,
+        "gt120Usd": 9064.58
       },
       "hfSource": "onchain-multicall3",
       "minHealthFactor": 1.0981,
       "warnings": [],
       "maxSingleTxClearUsd": 709628,
       "optimalProfitChunkUsd": 425777,
-      "optimalChunkProfitUsd": 18424.61,
+      "optimalChunkProfitUsd": 18428.47,
       "pendleImpactQuotes": [
         {
           "notionalUsd": 154116,
@@ -574,22 +574,22 @@
         {
           "notionalUsd": 308231,
           "debtNotionalUsd": 283851,
-          "slippageBps": 35.8
+          "slippageBps": 35.7
         },
         {
           "notionalUsd": 462347,
           "debtNotionalUsd": 425777,
-          "slippageBps": 47.8
+          "slippageBps": 47.7
         },
         {
-          "notionalUsd": 616462,
+          "notionalUsd": 616463,
           "debtNotionalUsd": 567702,
-          "slippageBps": 59.9
+          "slippageBps": 59.8
         },
         {
           "notionalUsd": 770579,
           "debtNotionalUsd": 709628,
-          "slippageBps": 74.3
+          "slippageBps": 74.1
         }
       ],
       "pendleEntryQuotes": [
@@ -616,14 +616,14 @@
       ],
       "liquidationCheck": {
         "route": "Pendle AMM (RouterStatic) -> sUSDat -> Curve USDC",
-        "largestBorrowerDebtUsd": 730088.11,
-        "seizedShares": 814658.22,
-        "pendleImpactBps": 76.8,
+        "largestBorrowerDebtUsd": 730091.78,
+        "seizedShares": 814654.94,
+        "pendleImpactBps": 76.6,
         "ammCapHitOnFullWhale": false,
         "ammError": null,
-        "expectedLoanOutUsd": 728600.19,
-        "netLiquidatorProfitUsd": -1487.92,
-        "netLiquidatorMarginBps": -20.4,
+        "expectedLoanOutUsd": 728612,
+        "netLiquidatorProfitUsd": -1479.78,
+        "netLiquidatorMarginBps": -20.3,
         "clearablePctOfLargest": 97.2,
         "estimatedChunks": 2,
         "status": "PARTIAL_OR_BACKSTOP"
@@ -639,7 +639,7 @@
       "oracleAddress": "0x034f45AcCB8949e55366BEc6d4023d1C1E372Dad",
       "oracleLive": true,
       "oracleError": null,
-      "oraclePriceUsd": 0.996941,
+      "oraclePriceUsd": 0.996947,
       "oracleVsNavPct": -0.31,
       "oracleBasisNote": "vs $1.00 par (Pendle 900s PT-to-USDat TWAP; assumes 1 USDat = $1)",
       "pendleTwapUsd": null,
@@ -648,30 +648,30 @@
       "liquidationBonusBps": 261.7,
       "ptExpiry": "2027-01-14T00:00:00.000Z",
       "daysToExpiry": 23,
-      "supplyUsd": 3672387.95,
-      "borrowUsd": 2365221.74,
+      "supplyUsd": 3672396.3,
+      "borrowUsd": 2365230.09,
       "idleLiquidityUsd": 1307166.21,
       "utilizationPct": 64.41,
-      "rateAtTargetPerSec": 1.248506904030848e-9,
+      "rateAtTargetPerSec": 1.24648186653587e-9,
       "feePct": 0,
-      "supplyApyPct": 2.03,
-      "borrowApyPct": 3.15,
+      "supplyApyPct": 2.02,
+      "borrowApyPct": 3.14,
       "positionsVerified": true,
       "borrowerCount": 10,
-      "largestBorrowerUsd": 1743053.61,
+      "largestBorrowerUsd": 1743059.77,
       "largestBorrowerHf": 1.0142,
       "hfBuckets": {
-        "lt105Usd": 1743053.61,
-        "b105to110Usd": 496003.01,
-        "b110to120Usd": 34987.13,
-        "gt120Usd": 91177.67
+        "lt105Usd": 1743059.77,
+        "b105to110Usd": 496004.76,
+        "b110to120Usd": 34987.26,
+        "gt120Usd": 91177.98
       },
       "hfSource": "onchain-multicall3",
       "minHealthFactor": 1.0142,
       "warnings": [],
       "maxSingleTxClearUsd": 306509,
       "optimalProfitChunkUsd": 245207,
-      "optimalChunkProfitUsd": 4871.22,
+      "optimalChunkProfitUsd": 4872.94,
       "pendleImpactQuotes": [
         {
           "notionalUsd": 62906,
@@ -681,7 +681,7 @@
         {
           "notionalUsd": 125812,
           "debtNotionalUsd": 122604,
-          "slippageBps": 18.4
+          "slippageBps": 18.3
         },
         {
           "notionalUsd": 188717,
@@ -691,32 +691,32 @@
         {
           "notionalUsd": 251623,
           "debtNotionalUsd": 245207,
-          "slippageBps": 36.7
+          "slippageBps": 36.6
         },
         {
           "notionalUsd": 314530,
           "debtNotionalUsd": 306509,
-          "slippageBps": 58.8
+          "slippageBps": 58.7
         }
       ],
       "pendleEntryQuotes": [
         {
           "notionalUsd": 25000,
-          "slippageBps": 6
+          "slippageBps": 5.4
         },
         {
           "notionalUsd": 50000,
-          "slippageBps": 15.9
+          "slippageBps": 15.3
         },
         {
           "notionalUsd": 68000,
-          "slippageBps": 29.5
+          "slippageBps": 28.9
         }
       ],
       "liquidationCheck": {
         "route": "Pendle AMM (RouterStatic) -> USDat -> Curve USDC",
-        "largestBorrowerDebtUsd": 1743053.61,
-        "seizedShares": 1794152.91,
+        "largestBorrowerDebtUsd": 1743059.77,
+        "seizedShares": 1794149.22,
         "pendleImpactBps": null,
         "ammCapHitOnFullWhale": true,
         "ammError": "MarketProportionTooHigh()",
@@ -738,7 +738,7 @@
       "oracleAddress": "0x1f741cB8E43e82C0abD66bb2A724b013ee2fc26c",
       "oracleLive": true,
       "oracleError": null,
-      "oraclePriceUsd": 0.998139,
+      "oraclePriceUsd": 0.998144,
       "oracleVsNavPct": -0.19,
       "oracleBasisNote": "vs $1.00 par (Pendle 900s PT-to-USDat TWAP; assumes 1 USDat = $1)",
       "pendleTwapUsd": null,
@@ -747,20 +747,20 @@
       "liquidationBonusBps": 261.7,
       "ptExpiry": "2027-01-14T00:00:00.000Z",
       "daysToExpiry": 23,
-      "supplyUsd": 63127.29,
-      "borrowUsd": 34162.27,
+      "supplyUsd": 63127.38,
+      "borrowUsd": 34162.36,
       "idleLiquidityUsd": 28965.02,
       "utilizationPct": 54.12,
-      "rateAtTargetPerSec": 1.0798742574353024e-9,
+      "rateAtTargetPerSec": 1.077419132437128e-9,
       "feePct": 0,
-      "supplyApyPct": 1.31,
-      "borrowApyPct": 2.42,
+      "supplyApyPct": 1.3,
+      "borrowApyPct": 2.41,
       "positionsVerified": true,
       "borrowerCount": 3,
-      "largestBorrowerUsd": 33711.96,
+      "largestBorrowerUsd": 33712.05,
       "largestBorrowerHf": 1.0426,
       "hfBuckets": {
-        "lt105Usd": 33711.96,
+        "lt105Usd": 33712.05,
         "b105to110Usd": 440.91,
         "b110to120Usd": 0,
         "gt120Usd": 9.19
@@ -770,7 +770,7 @@
       "warnings": [],
       "maxSingleTxClearUsd": 306509,
       "optimalProfitChunkUsd": 245207,
-      "optimalChunkProfitUsd": 4759.6,
+      "optimalChunkProfitUsd": 4761.32,
       "pendleImpactQuotes": [
         {
           "notionalUsd": 62906,
@@ -780,7 +780,7 @@
         {
           "notionalUsd": 125812,
           "debtNotionalUsd": 122604,
-          "slippageBps": 18.4
+          "slippageBps": 18.3
         },
         {
           "notionalUsd": 188717,
@@ -795,32 +795,32 @@
         {
           "notionalUsd": 314530,
           "debtNotionalUsd": 306509,
-          "slippageBps": 58.5
+          "slippageBps": 58.4
         }
       ],
       "pendleEntryQuotes": [
         {
           "notionalUsd": 25000,
-          "slippageBps": 6
+          "slippageBps": 5.4
         },
         {
           "notionalUsd": 50000,
-          "slippageBps": 15.9
+          "slippageBps": 15.3
         },
         {
           "notionalUsd": 68000,
-          "slippageBps": 29.5
+          "slippageBps": 28.9
         }
       ],
       "liquidationCheck": {
         "route": "Pendle AMM (RouterStatic) -> USDat -> Curve USDC -> 3pool USDT",
-        "largestBorrowerDebtUsd": 33711.96,
-        "seizedShares": 34658.62,
+        "largestBorrowerDebtUsd": 33712.05,
+        "seizedShares": 34658.52,
         "pendleImpactBps": 6,
         "ammCapHitOnFullWhale": false,
         "ammError": null,
-        "expectedLoanOutUsd": 34541.05,
-        "netLiquidatorProfitUsd": 829.09,
+        "expectedLoanOutUsd": 34541.18,
+        "netLiquidatorProfitUsd": 829.13,
         "netLiquidatorMarginBps": 245.9,
         "clearablePctOfLargest": 100,
         "estimatedChunks": 1,
@@ -834,7 +834,7 @@
       "marketAddress": "0x4ccf6deb3d1895373f604b418ff55d8adae8b846",
       "ptAddress": "0xba96292ee7673e3b546cc90db6d97111cd9a314f",
       "expiry": "2027-01-14T00:00:00.000Z",
-      "liquidityUsd": 409328.67,
+      "liquidityUsd": 409343.4,
       "impliedApyPct": 5.02,
       "underlyingApyPct": null,
       "aggregatedApyPct": 4.27
@@ -844,7 +844,7 @@
       "marketAddress": "0xb6fe0f0811931a38aa97534bac3c147437223e38",
       "ptAddress": "0x0b985c624bb2949432cce77cfd246f01390a0517",
       "expiry": "2027-01-14T00:00:00.000Z",
-      "liquidityUsd": 1142648.24,
+      "liquidityUsd": 1142689.2,
       "impliedApyPct": 8.26,
       "underlyingApyPct": null,
       "aggregatedApyPct": 1.01
