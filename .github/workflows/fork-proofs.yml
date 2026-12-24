@@ -1,8 +1,8 @@
-name: Saturn Mainnet Fork Proofs (67/67)
+name: Saturn Mainnet Fork Proofs
 
 on:
   schedule:
-    # Twice daily: 02:23 UTC (off-hours Elevated 300bps) & 14:23 UTC (US Regular 10bps)
+    # Twice daily live-mainnet solvency smoke: 02:23 UTC (off-hours Elevated 300bps) & 14:23 UTC (US Regular 10bps)
     - cron: "23 2,14 * * *"
   push:
     branches: [main]
@@ -13,14 +13,21 @@ on:
   workflow_dispatch:
 
 concurrency:
-  group: saturn-fork-proofs
+  group: saturn-fork-proofs-${{ github.event_name }}
   cancel-in-progress: true
 
 permissions:
   contents: read
 
+env:
+  # Verified Ethereum mainnet archive block (2026-12-24 05:18 UTC, sUSDat NAV $1.0539, Curve USDat/USDC balanced 50.9% USDC)
+  PINNED_FORK_BLOCK: "26698098"
+  LIVE_BACKSTOP_SMOKE_REGEX: "testBackstopClears670kUsdtWhaleInOneTxAndSettlesProfitably|testBackstopClears770kPtSusdatWhaleInOneTx|testBackstopClears3530kPtUsdatWhaleInOneTx|testInstantExitBuysLimitBlockedSwrNftAndCapturesDiscount|testProcessedNftDiscountExceedsMaxCurveSlippage|testIdleAaveYieldAccruesAndGuardsHold|testUsdatToPyusdxHop1AtomicAndHop2KybGated"
+
 jobs:
-  fork-proofs:
+  pinned-regression:
+    name: Pinned-Block Regression Suite (67/67)
+    if: github.event_name != 'schedule'
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
@@ -31,7 +38,54 @@ jobs:
       - name: Install Foundry
         uses: foundry-rs/foundry-toolchain@v1
 
-      - name: Run live mainnet fork liquidation proofs
+      - name: Run full 67/67 regression suite on pinned mainnet block
+        env:
+          CUSTOM_RPC: ${{ secrets.ETH_RPC_URL }}
+        run: |
+          RPCS=()
+          if [ -n "$CUSTOM_RPC" ]; then
+            RPCS+=("$CUSTOM_RPC")
+          fi
+          RPCS+=(
+            "https://mainnet.gateway.tenderly.co"
+            "https://rpc.mevblocker.io"
+            "https://eth.drpc.org"
+          )
+          for url in "${RPCS[@]}"; do
+            echo "Trying archive fork RPC: $url (block $PINNED_FORK_BLOCK)"
+            LOG_FILE="$(mktemp)"
+            set +e
+            forge test --fork-url "$url" --fork-block-number "$PINNED_FORK_BLOCK" --threads 2 --fork-retries 4 --fork-retry-backoff 2000 -vv 2>&1 | tee "$LOG_FILE"
+            STATUS=${PIPESTATUS[0]}
+            set -e
+            if [ "$STATUS" -eq 0 ]; then
+              rm -f "$LOG_FILE"
+              exit 0
+            fi
+            if grep -Eq "HTTP error|Failed to send/recv|database error|Max retries exceeded|connection refused|timed out|502 Bad Gateway|503 Service|429 Too Many|Archive requests require|historical state" "$LOG_FILE"; then
+              echo "RPC transport/archive failure ($url), trying next..."
+              rm -f "$LOG_FILE"
+              continue
+            fi
+            echo "Deterministic Solidity test failure on $url (not an RPC error); stopping immediately."
+            rm -f "$LOG_FILE"
+            exit "$STATUS"
+          done
+          exit 1
+
+  live-mainnet-smoke:
+    name: Live Mainnet Solvency Smoke (27/27)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Install Foundry
+        uses: foundry-rs/foundry-toolchain@v1
+
+      - name: Run live-head liquidation and backstop solvency proofs
         env:
           CUSTOM_RPC: ${{ secrets.ETH_RPC_URL }}
         run: |
@@ -47,10 +101,13 @@ jobs:
             )
           fi
           for url in "${RPCS[@]}"; do
-            echo "Trying fork RPC: $url"
+            echo "Trying live-head fork RPC: $url"
             LOG_FILE="$(mktemp)"
             set +e
-            forge test --fork-url "$url" --threads 2 --fork-retries 4 --fork-retry-backoff 2000 -vv 2>&1 | tee "$LOG_FILE"
+            (
+              forge test --match-contract SaturnLiquidatorForkTest --fork-url "$url" --threads 2 --fork-retries 4 --fork-retry-backoff 2000 -vv &&
+              forge test --match-contract SaturnBackstopForkTest --match-test "$LIVE_BACKSTOP_SMOKE_REGEX" --fork-url "$url" --threads 2 --fork-retries 4 --fork-retry-backoff 2000 -vv
+            ) 2>&1 | tee "$LOG_FILE"
             STATUS=${PIPESTATUS[0]}
             set -e
             if [ "$STATUS" -eq 0 ]; then

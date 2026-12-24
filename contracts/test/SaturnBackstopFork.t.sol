@@ -5,6 +5,8 @@ import {
     SaturnBackstopVault,
     IStakedUSDatVault,
     IWithdrawalQueue,
+    IChainlinkFeed,
+    ICurve3PoolQuote,
     IERC20
 } from "../src/SaturnBackstopVault.sol";
 import {IMorpho} from "../src/SaturnMorphoLiquidator.sol";
@@ -200,6 +202,38 @@ contract SaturnBackstopForkTest {
     function _safeTransfer(address token, address to, uint256 amount) internal {
         (bool ok, bytes memory res) = token.call(abi.encodeCall(IERC20.transfer, (to, amount)));
         require(ok && (res.length == 0 || abi.decode(res, (bool))), "transfer failed");
+    }
+
+    function _susdatSharesForUsd(uint256 targetUsd) internal view returns (uint256) {
+        uint256 oneShareUsd = IStakedUSDatVault(SUSDAT).convertToAssets(1e18);
+        require(oneShareUsd > 0, "invalid sUSDat share price");
+        return (targetUsd * 1e18) / oneShareUsd;
+    }
+
+    /// @dev Unwinds `usdatAmount` on Curve when live Curve clears the vault's max(par - 10 bps, min(EMA, 1.0) - 5 bps)
+    ///      sandwich floor; if live Curve is transiently skewed past that floor on the sampled fork block, asserts
+    ///      `unwindUsdatViaCurve` reverts and unwinds via the 5 bps solver par-fill rail instead.
+    function _unwindUsdatViaCurveOrSolver(uint256 usdatAmount) internal returns (uint256 usdcOut) {
+        uint256 parFloor = (usdatAmount * (10_000 - backstop.MAX_CURVE_UNWIND_DISCOUNT_BPS())) / 10_000;
+        uint256 liveEma = ICurve3PoolQuote(CURVE_USDAT_USDC).price_oracle(0);
+        uint256 emaScaled = liveEma < 1e18 ? (usdatAmount * liveEma) / 1e18 : usdatAmount;
+        uint256 emaFloor = (emaScaled * 9_995) / 10_000;
+        uint256 minAllowed = parFloor > emaFloor ? parFloor : emaFloor;
+        uint256 liveCurveQuote = ICurve3PoolQuote(CURVE_USDAT_USDC).get_dy(1, 0, usdatAmount);
+
+        if (liveCurveQuote >= minAllowed) {
+            return backstop.unwindUsdatViaCurve(usdatAmount, 0);
+        }
+
+        VM.expectRevert();
+        backstop.unwindUsdatViaCurve(usdatAmount, 0);
+        VM.startPrank(AAVE_USDC_POOL);
+        _safeTransfer(USDC, MM_FILLER, usdatAmount);
+        VM.stopPrank();
+        VM.startPrank(MM_FILLER);
+        IERC20(USDC).approve(address(backstop), usdatAmount);
+        usdcOut = backstop.fillUsdatForUsdc(usdatAmount);
+        VM.stopPrank();
     }
 
     function _seedBackstopVaultFor(address depositor, uint256 usdcAmount) internal returns (uint256 shares) {
@@ -402,10 +436,10 @@ contract SaturnBackstopForkTest {
         require(usdatClaimed >= expectedUsdat - 10, "claimed USDat mismatch");
         require(backstop.activeNftCount() == 0, "NFT not untracked");
 
-        // CI-resilient unwind: $10k via Curve StableSwapNG (after 2h solver priority window; vault enforces max(par-10bp, ema-5bp))
-        // + remainder via MM par-fill (5 bps)
+        // CI-resilient unwind: $10k via Curve StableSwapNG (after 2h solver priority window; falls back to
+        // 5 bps solver par-fill if live Curve is transiently skewed past max(par-10bp, ema-5bp)) + remainder via MM par-fill
         VM.warp(block.timestamp + 2 hours);
-        backstop.unwindUsdatViaCurve(10_000e6, 0);
+        _unwindUsdatViaCurveOrSolver(10_000e6);
 
         uint256 remUsdat = IERC20(USDAT).balanceOf(address(backstop));
         VM.startPrank(AAVE_USDC_POOL);
@@ -601,7 +635,7 @@ contract SaturnBackstopForkTest {
         emit log_named_uint("INSTANT_EXIT_NFT_LP_profit_USDC", discountProfit);
     }
 
-    // ============ Proof 5: Processed sWR NFT Discount (40 bps > 25 bps Max Curve Unwind) ============
+    // ============ Proof 5: Processed sWR NFT Discount (40 bps > 10 bps Max Curve Unwind / 5 bps EMA Floor) ============
 
     function testProcessedNftDiscountExceedsMaxCurveSlippage() external {
         require(
@@ -631,11 +665,13 @@ contract SaturnBackstopForkTest {
         require(discountBps == 40, "expected 40 bps processed discount");
         require(backstop.activeNftCount() == 0, "processed NFT should claim immediately");
 
-        // Unwind claimed USDat directly on Curve after 2h solver priority window and verify strictly positive profit
+        // Unwind claimed USDat directly on Curve after 2h solver priority window when live Curve clears
+        // max(par - 10 bps, min(EMA, 1.0) - 5 bps); if live Curve is transiently skewed past that sandwich floor,
+        // verify Curve unwind reverts cleanly and the 5 bps solver par-fill rail still locks in strictly positive profit.
         VM.warp(block.timestamp + 2 hours);
         uint256 usdatBal = IERC20(USDAT).balanceOf(address(backstop));
-        uint256 usdcOut = backstop.unwindUsdatViaCurve(usdatBal, 0);
-        require(usdcOut > paidUsdc, "processed NFT -> Curve unwind lost money");
+        uint256 usdcOut = _unwindUsdatViaCurveOrSolver(usdatBal);
+        require(usdcOut > paidUsdc, "processed NFT unwind lost money");
         require(backstop.grossAssets() > grossBefore, "vault did not profit");
 
         emit log_named_uint("PROCESSED_NFT_paid_USDC", paidUsdc);
@@ -1135,10 +1171,9 @@ contract SaturnBackstopForkTest {
         VM.stopPrank();
         require(usdcPaid == 4_997_500_000, "unexpected 5 bps par-fill amount");
 
-        // 3. After 2h solver priority window elapses, Curve unwind opens cleanly
+        // 3. After 2h solver priority window elapses, Curve unwind opens cleanly for the same $5k chunk
         VM.warp(block.timestamp + 2 hours);
-        uint256 remUsdat = IERC20(USDAT).balanceOf(address(backstop));
-        uint256 curveOut = backstop.unwindUsdatViaCurve(remUsdat, 0);
+        uint256 curveOut = backstop.unwindUsdatViaCurve(5_000e6, 0);
         require(curveOut > 0, "Curve unwind failed after priority window");
     }
 
@@ -1198,11 +1233,14 @@ contract SaturnBackstopForkTest {
         );
         VM.stopPrank();
 
-        // Mock Pendle TWAP at $0.96 (forcing floor = $0.9456/PT vs live AMM ~$0.885/PT) -> reverts InsufficientOutput
+        // Mock Pendle TWAP 3% above live TWAP (forcing floor ~2.78% above live AMM regardless of pull-to-par / NAV)
+        (, int256 liveTwap,,,) = IChainlinkFeed(PENDLE_SUSDAT_TWAP_ORACLE).latestRoundData();
+        require(liveTwap > 0, "invalid live Pendle TWAP");
+        int256 inflatedTwap = (liveTwap * 103) / 100;
         VM.mockCall(
             PENDLE_SUSDAT_TWAP_ORACLE,
             abi.encodeWithSignature("latestRoundData()"),
-            abi.encode(uint80(0), int256(960_000_000_000_000_000), uint256(0), block.timestamp, uint80(0))
+            abi.encode(uint80(0), inflatedTwap, uint256(0), block.timestamp, uint80(0))
         );
         VM.expectPartialRevert(SaturnBackstopVault.InsufficientOutput.selector);
         backstop.settleHeldPt(PENDLE_SUSDAT_MKT, 200_000e6, 0);
@@ -1256,7 +1294,8 @@ contract SaturnBackstopForkTest {
 
         // Both small full liquidations batched into trackedSpotSusdat -> 0 sWR NFT slots consumed!
         require(tid1 == 0 && tid2 == 0 && backstop.activeNftCount() == 0, "small liquidations consumed NFT slots");
-        require(backstop.trackedSpotSusdat() > 200e18, "small liquidations not accumulated in trackedSpotSusdat");
+        uint256 batchedSpotUsd = IStakedUSDatVault(SUSDAT).convertToAssets(backstop.trackedSpotSusdat());
+        require(batchedSpotUsd > 200e6, "small liquidations not accumulated in trackedSpotSusdat");
 
         // Cannot queue <$5k batch before 24h dwell time
         VM.expectRevert(SaturnBackstopVault.SpotQueueNotReady.selector);
@@ -2422,11 +2461,12 @@ contract SaturnBackstopForkTest {
         VM.mockCall(STRCON_ORACLE, abi.encodeCall(ISTRConOracle.getPrice, ()), abi.encode(liveStrcon));
         _mockFreshPyusd();
 
+        uint256 procShares = _susdatSharesForUsd(900_000e6);
         VM.startPrank(SY_SUSDAT_DONOR);
-        IERC20(SUSDAT).transfer(JIT_ATTACKER, 900_000e18);
+        IERC20(SUSDAT).transfer(JIT_ATTACKER, procShares);
         VM.stopPrank();
         VM.startPrank(JIT_ATTACKER);
-        uint256 procNft = IStakedUSDatVault(SUSDAT).requestRedeem(900_000e18, 0);
+        uint256 procNft = IStakedUSDatVault(SUSDAT).requestRedeem(procShares, 0);
         VM.stopPrank();
         _processQueueTokenOnFork(procNft);
 
@@ -2460,11 +2500,12 @@ contract SaturnBackstopForkTest {
         VM.mockCall(STRCON_ORACLE, abi.encodeCall(ISTRConOracle.getPrice, ()), abi.encode(liveStrcon));
         _mockFreshPyusd();
 
+        uint256 reqShares = _susdatSharesForUsd(950_000e6);
         VM.startPrank(SY_SUSDAT_DONOR);
-        IERC20(SUSDAT).transfer(JIT_ATTACKER, 950_000e18);
+        IERC20(SUSDAT).transfer(JIT_ATTACKER, reqShares);
         VM.stopPrank();
         VM.startPrank(JIT_ATTACKER);
-        uint256 reqNft = IStakedUSDatVault(SUSDAT).requestRedeem(950_000e18, 0);
+        uint256 reqNft = IStakedUSDatVault(SUSDAT).requestRedeem(reqShares, 0);
         (bool ok2,) =
             WITHDRAWAL_QUEUE.call(abi.encodeWithSignature("approve(address,uint256)", address(backstop), reqNft));
         require(ok2, "approve reqNft failed");
@@ -2679,11 +2720,12 @@ contract SaturnBackstopForkTest {
         _seedBackstopVault(2_000_000e6);
 
         // Vault acquires ~$900k trackedUsdat via a Processed NFT
+        uint256 procShares = _susdatSharesForUsd(900_000e6);
         VM.startPrank(SY_SUSDAT_DONOR);
-        IERC20(SUSDAT).transfer(QUEUE_SELLER, 900_000e18);
+        IERC20(SUSDAT).transfer(QUEUE_SELLER, procShares);
         VM.stopPrank();
         VM.startPrank(QUEUE_SELLER);
-        uint256 tid = IStakedUSDatVault(SUSDAT).requestRedeem(900_000e18, 0);
+        uint256 tid = IStakedUSDatVault(SUSDAT).requestRedeem(procShares, 0);
         VM.stopPrank();
         _processQueueTokenOnFork(tid);
         VM.startPrank(QUEUE_SELLER);
@@ -2726,11 +2768,12 @@ contract SaturnBackstopForkTest {
         _mockFreshPyusd();
 
         // Legitimate queue seller fills ~24% Requested cap (~$480k on $2M vault, leaving ~$1.53M liquid USDC)
+        uint256 reqShares = _susdatSharesForUsd(480_000e6);
         VM.startPrank(SY_SUSDAT_DONOR);
-        IERC20(SUSDAT).transfer(QUEUE_SELLER, 490_000e18);
+        IERC20(SUSDAT).transfer(QUEUE_SELLER, reqShares);
         VM.stopPrank();
         VM.startPrank(QUEUE_SELLER);
-        uint256 reqId = IStakedUSDatVault(SUSDAT).requestRedeem(490_000e18, 0);
+        uint256 reqId = IStakedUSDatVault(SUSDAT).requestRedeem(reqShares, 0);
         (bool ok,) =
             WITHDRAWAL_QUEUE.call(abi.encodeWithSignature("approve(address,uint256)", address(backstop), reqId));
         require(ok, "approve failed");

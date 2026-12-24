@@ -1,9 +1,11 @@
 name: Saturn Live Snapshot & Pages Deploy
 
 on:
+  # Primary hourly refresh is dispatched at :17 past every hour via workflow_dispatch
+  # by the Cloudflare Worker (saturn-liquidity-monitor.mail-ops.workers.dev).
+  # Keep a sparse 6h fallback offset by 30m so snapshots still update if the Worker PAT expires.
   schedule:
-    # Hourly background ledger refresh (browser clients also fetch live current-block RPC directly)
-    - cron: "17 * * * *"
+    - cron: "47 */6 * * *"
   push:
     branches: [main]
     paths:
